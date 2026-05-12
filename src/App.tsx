@@ -1,49 +1,108 @@
 import { useState } from "react";
-import reactLogo from "./assets/react.svg";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+  const [backupPath, setBackupPath] = useState("");
+  const [password, setPassword] = useState("");
+  const [status, setStatus] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+  async function logMessages() {
+    setIsLoading(true);
+    setStatus("Reading messages...");
+
+    // #region agent log
+    fetch('http://127.0.0.1:7734/ingest/11606d27-f91f-42e8-a090-fee46b7f000f', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '5085b2' },
+      body: JSON.stringify({
+        sessionId: '5085b2',
+        runId: 'initial',
+        hypothesisId: 'H3',
+        location: 'src/App.tsx:logMessages-start',
+        message: 'invoke(log_backup_messages) about to fire',
+        data: { pathLen: backupPath.length, hasPassword: password.length > 0 },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+    // #endregion
+
+    const t0 = Date.now();
+    try {
+      const count = await invoke<number>("log_backup_messages", {
+        path: backupPath,
+        password: password.length > 0 ? password : null,
+        limit: 5,
+      });
+      // #region agent log
+      fetch('http://127.0.0.1:7734/ingest/11606d27-f91f-42e8-a090-fee46b7f000f', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '5085b2' },
+        body: JSON.stringify({
+          sessionId: '5085b2',
+          runId: 'initial',
+          hypothesisId: 'H5',
+          location: 'src/App.tsx:logMessages-resolved',
+          message: 'invoke resolved',
+          data: { count, elapsedMs: Date.now() - t0 },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
+      // #endregion
+      setStatus(`Logged ${count} messages. Check the Tauri terminal output.`);
+    } catch (error) {
+      // #region agent log
+      fetch('http://127.0.0.1:7734/ingest/11606d27-f91f-42e8-a090-fee46b7f000f', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': '5085b2' },
+        body: JSON.stringify({
+          sessionId: '5085b2',
+          runId: 'initial',
+          hypothesisId: 'H5',
+          location: 'src/App.tsx:logMessages-rejected',
+          message: 'invoke rejected',
+          data: { error: String(error), elapsedMs: Date.now() - t0 },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
+      // #endregion
+      setStatus(String(error));
+    } finally {
+      setIsLoading(false);
+    }
   }
 
   return (
     <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
+      <h1>Hermes</h1>
+      <p>Paste an iOS backup folder or a direct messages database path.</p>
 
       <form
-        className="row"
+        className="column"
         onSubmit={(e) => {
           e.preventDefault();
-          greet();
+          logMessages();
         }}
       >
         <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
+          id="backup-path-input"
+          value={backupPath}
+          onChange={(e) => setBackupPath(e.currentTarget.value)}
+          placeholder="~/Library/Application Support/MobileSync/Backup/<deviceid>"
         />
-        <button type="submit">Greet</button>
+        <input
+          id="backup-password-input"
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.currentTarget.value)}
+          placeholder="Backup password (leave blank if not encrypted)"
+        />
+        <button type="submit" disabled={isLoading}>
+          {isLoading ? "Reading..." : "Log 5 messages"}
+        </button>
       </form>
-      <p>{greetMsg}</p>
+      <p>{status}</p>
     </main>
   );
 }
