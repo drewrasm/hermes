@@ -12,11 +12,21 @@
 //! - **`custom_attachment_root`**: Optional; forwarded to
 //!   [`Attachment::resolved_attachment_path`](imessage_database::tables::attachment::Attachment::resolved_attachment_path)
 //!   on macOS only (replaces `~/Library/Messages` or `~/Library/SMS` prefix).
+//!
+//! ## Optional date filter
+//! - **`messageDateStartUnixMs`** / **`messageDateEndUnixMs`**: Unix timestamps in **milliseconds** (UTC).
+//!   When either is set, only `message` rows whose `date` falls in the inclusive range are copied (after
+//!   normalizing stored values the same way as [`imessage_database::util::dates::get_local_time`](imessage_database::util::dates::get_local_time):
+//!   values `>= 1_000_000_000_000` are nanoseconds since 2001-01-01 UTC, otherwise seconds since that epoch).
+//! - Start uses `floor(ms/1000)`; end uses **inclusive** upper bound via `(end_ms + 999) / 1000` in whole seconds.
+//! - Rows with NULL `date` are excluded whenever a bound is present.
+//! - Join tables, `chat`, `handle`, and `attachment` rows are pruned to stay consistent with the filtered messages.
 
 use std::path::{Path, PathBuf};
 
 use imessage_database::tables::attachment::Attachment;
 use imessage_database::tables::table::ATTACHMENT;
+use imessage_database::util::dates::{TIMESTAMP_FACTOR, get_offset};
 use imessage_database::util::platform::Platform;
 use rusqlite::{Connection, OpenFlags, types::Value};
 use serde::{Deserialize, Serialize};
@@ -29,7 +39,11 @@ const JOIN_TABLES: &[&str] = &[
     "chat_handle_join",
     "message_attachment_join",
 ];
+/// Join tables whose rows are filtered by `message_id` when using a date range.
+const JOIN_TABLES_BY_MESSAGE_ID: &[&str] = &["chat_message_join", "message_attachment_join"];
 const RECOVERABLE_JOIN: &str = "chat_recoverable_message_join";
+/// Same threshold as `imessage_database::util::dates::get_local_time` for nano vs second storage.
+const MESSAGE_DATE_NANO_THRESHOLD: i64 = 1_000_000_000_000;
 
 const PROGRESS_EVENT: &str = "bundle-clone-progress";
 
@@ -57,6 +71,12 @@ pub struct CloneBundleRequest {
     pub custom_attachment_root: Option<String>,
     #[serde(default)]
     pub include_recoverable_join: bool,
+    /// Inclusive lower bound: Unix time in milliseconds (UTC). Omit with `messageDateEndUnixMs` for open start.
+    #[serde(default)]
+    pub message_date_start_unix_ms: Option<i64>,
+    /// Inclusive upper bound: Unix time in milliseconds (UTC). Omit with `messageDateStartUnixMs` for open end.
+    #[serde(default)]
+    pub message_date_end_unix_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +86,7 @@ pub struct CloneBundleResult {
     pub output_chat_db_path: Option<String>,
     pub output_attachments_dir: Option<String>,
     pub error: Option<String>,
+    pub date_filter_applied: bool,
     pub handles_copied: u64,
     pub chats_copied: u64,
     pub messages_copied: u64,
@@ -89,6 +110,106 @@ fn parse_platform(s: &str) -> Result<Platform, String> {
     Platform::from_cli(s.trim()).ok_or_else(|| {
         format!("Invalid platform {s:?}: expected \"macos\" or \"ios\" (any case).")
     })
+}
+
+/// When either bound is `Some`, returns `(start_seconds_since_2001, end_seconds_since_2001)` with
+/// inclusive end in whole seconds (see module docs).
+fn resolve_date_bounds(req: &CloneBundleRequest) -> Result<Option<(Option<i64>, Option<i64>)>, String> {
+    let start = req.message_date_start_unix_ms;
+    let end = req.message_date_end_unix_ms;
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let off = get_offset();
+    let start_s = start.map(|ms| ms / 1000 - off);
+    let end_s = end.map(|ms| (ms.saturating_add(999)) / 1000 - off);
+    if let (Some(s), Some(e)) = (start_s, end_s) {
+        if s > e {
+            return Err(
+                "messageDateStartUnixMs must be <= messageDateEndUnixMs after conversion to the Apple timeline."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(Some((start_s, end_s)))
+}
+
+fn message_date_normalized_expr() -> String {
+    format!(
+        "(CASE WHEN src.message.date >= {MESSAGE_DATE_NANO_THRESHOLD} THEN src.message.date / {TIMESTAMP_FACTOR} ELSE src.message.date END)"
+    )
+}
+
+fn copy_join_table(dest: &Connection, table: &str) -> rusqlite::Result<usize> {
+    let sql = format!("INSERT INTO main.{table} SELECT * FROM src.{table}");
+    dest.execute(&sql, [])
+}
+
+fn copy_table_preserving_rowid(dest: &Connection, table: &str, cols: &[String]) -> rusqlite::Result<usize> {
+    let col_list = cols.join(", ");
+    let sql = format!(
+        "INSERT INTO main.{table} (rowid, {col_list}) SELECT rowid, {col_list} FROM src.{table}"
+    );
+    dest.execute(&sql, [])
+}
+
+fn copy_message_with_date_filter(
+    dest: &Connection,
+    cols: &[String],
+    start_s: Option<i64>,
+    end_s: Option<i64>,
+) -> rusqlite::Result<usize> {
+    let col_list = cols.join(", ");
+    let norm = message_date_normalized_expr();
+    let mut sql = format!(
+        "INSERT INTO main.message (rowid, {col_list}) SELECT rowid, {col_list} FROM src.message WHERE src.message.date IS NOT NULL",
+        col_list = col_list
+    );
+    let mut params: Vec<i64> = Vec::new();
+    if let Some(s) = start_s {
+        sql.push_str(&format!(" AND {norm} >= ?"));
+        params.push(s);
+    }
+    if let Some(e) = end_s {
+        sql.push_str(&format!(" AND {norm} <= ?"));
+        params.push(e);
+    }
+    dest.execute(&sql, rusqlite::params_from_iter(params))
+}
+
+fn copy_join_where_message_in_main(dest: &Connection, table: &str) -> rusqlite::Result<usize> {
+    let sql = format!(
+        "INSERT INTO main.{table} SELECT * FROM src.{table} WHERE message_id IN (SELECT rowid FROM main.message)"
+    );
+    dest.execute(&sql, [])
+}
+
+fn copy_chat_referenced_by_joins(dest: &Connection, cols: &[String]) -> rusqlite::Result<usize> {
+    let col_list = cols.join(", ");
+    let sql = format!(
+        "INSERT INTO main.chat (rowid, {col_list}) SELECT rowid, {col_list} FROM src.chat \
+         WHERE rowid IN (SELECT DISTINCT chat_id FROM main.chat_message_join WHERE chat_id IS NOT NULL)"
+    );
+    dest.execute(&sql, [])
+}
+
+fn copy_chat_handle_join_filtered(dest: &Connection) -> rusqlite::Result<usize> {
+    let sql = "INSERT INTO main.chat_handle_join SELECT * FROM src.chat_handle_join \
+               WHERE chat_id IN (SELECT rowid FROM main.chat)";
+    dest.execute(sql, [])
+}
+
+fn copy_handle_referenced(dest: &Connection, cols: &[String]) -> rusqlite::Result<usize> {
+    let col_list = cols.join(", ");
+    let sql = format!(
+        "INSERT INTO main.handle (rowid, {col_list}) SELECT rowid, {col_list} FROM src.handle \
+         WHERE rowid IN ( \
+           SELECT handle_id FROM main.message WHERE handle_id IS NOT NULL \
+           UNION \
+           SELECT handle_id FROM main.chat_handle_join WHERE handle_id IS NOT NULL \
+         )"
+    );
+    dest.execute(&sql, [])
 }
 
 fn sql_string_literal(path: &Path) -> Result<String, String> {
@@ -148,19 +269,6 @@ fn table_column_names(conn: &Connection, schema: &str, table: &str) -> rusqlite:
         names.push(n?);
     }
     Ok(names)
-}
-
-fn copy_join_table(dest: &Connection, table: &str) -> rusqlite::Result<usize> {
-    let sql = format!("INSERT INTO main.{table} SELECT * FROM src.{table}");
-    dest.execute(&sql, [])
-}
-
-fn copy_table_preserving_rowid(dest: &Connection, table: &str, cols: &[String]) -> rusqlite::Result<usize> {
-    let col_list = cols.join(", ");
-    let sql = format!(
-        "INSERT INTO main.{table} (rowid, {col_list}) SELECT rowid, {col_list} FROM src.{table}"
-    );
-    dest.execute(&sql, [])
 }
 
 fn strip_attachments_suffix(raw: &str) -> Option<String> {
@@ -246,6 +354,7 @@ fn copy_attachments_phase(
     ios_backup_root: Option<&Path>,
     custom_attachment_root: Option<&str>,
     cols: &[String],
+    only_rowids_in_message_attachment_join: bool,
 ) -> Result<(u64, u64, u64), String> {
     let attachments_root = bundle_root.join("Attachments");
     std::fs::create_dir_all(&attachments_root)
@@ -257,7 +366,12 @@ fn copy_attachments_phase(
         "INSERT INTO main.{ATTACHMENT} (rowid, {col_list}) VALUES ({placeholders})"
     );
 
-    let select_sql = format!("SELECT rowid, {col_list} FROM src.{ATTACHMENT}");
+    let filter = if only_rowids_in_message_attachment_join {
+        " WHERE src.attachment.rowid IN (SELECT attachment_id FROM main.message_attachment_join)"
+    } else {
+        ""
+    };
+    let select_sql = format!("SELECT rowid, {col_list} FROM src.{ATTACHMENT}{filter}");
     let mut select = dest
         .prepare(&select_sql)
         .map_err(|e| format!("Prepare attachment SELECT: {e}"))?;
@@ -372,6 +486,9 @@ fn run_clone_inner(app: &AppHandle, req: CloneBundleRequest) -> Result<CloneBund
         .map(|s| expand_user_path(s))
         .filter(|p| !p.as_os_str().is_empty());
 
+    let date_bounds = resolve_date_bounds(&req)?;
+    let date_filter_applied = date_bounds.is_some();
+
     emit(
         app,
         "schema",
@@ -427,61 +544,156 @@ fn run_clone_inner(app: &AppHandle, req: CloneBundleRequest) -> Result<CloneBund
             .map_err(|e| format!("Could not ATTACH source database: {e}"))?;
         let _ = tx.execute_batch("PRAGMA src.query_only = ON");
 
-        emit(app, "joins", Some("Copying join tables…".to_string()), None);
-
-        for jt in JOIN_TABLES {
-            let n = copy_join_table(&tx, jt).map_err(|e| format!("Copy join {jt}: {e}"))?;
+        let att_stats = if let Some((start_s, end_s)) = date_bounds {
             emit(
                 app,
-                "joins",
-                Some(format!("Copied {jt} ({n} rows)")),
+                "core",
+                Some("Copying messages (date filter)…".to_string()),
+                None,
+            );
+            let msg_cols = table_column_names(&tx, "main", "message").map_err(|e| e.to_string())?;
+            let n = copy_message_with_date_filter(&tx, &msg_cols, start_s, end_s)
+                .map_err(|e| format!("Copy message (filtered): {e}"))?;
+            messages_copied = n as u64;
+            emit(
+                app,
+                "core",
+                Some(format!("Copied message ({n} rows, filtered)")),
                 Some(n as u64),
             );
-        }
 
-        if req.include_recoverable_join {
-            if table_exists(&tx, "src", RECOVERABLE_JOIN).map_err(|e| e.to_string())? {
-                let n = copy_join_table(&tx, RECOVERABLE_JOIN)
-                    .map_err(|e| format!("Copy {RECOVERABLE_JOIN}: {e}"))?;
+            emit(app, "joins", Some("Copying join tables (filtered)…".to_string()), None);
+            for jt in JOIN_TABLES_BY_MESSAGE_ID {
+                let n = copy_join_where_message_in_main(&tx, jt)
+                    .map_err(|e| format!("Copy join {jt} (filtered): {e}"))?;
                 emit(
                     app,
                     "joins",
-                    Some(format!("Copied {RECOVERABLE_JOIN} ({n} rows)")),
+                    Some(format!("Copied {jt} ({n} rows)")),
                     Some(n as u64),
                 );
             }
-        }
 
-        emit(app, "core", Some("Copying handle, chat, message…".to_string()), None);
-
-        for &t in &["handle", "chat", "message"] {
-            let cols = table_column_names(&tx, "main", t).map_err(|e| e.to_string())?;
-            let n = copy_table_preserving_rowid(&tx, t, &cols).map_err(|e| format!("Copy {t}: {e}"))?;
-            match t {
-                "handle" => handles_copied = n as u64,
-                "chat" => chats_copied = n as u64,
-                "message" => messages_copied = n as u64,
-                _ => {}
+            if req.include_recoverable_join {
+                if table_exists(&tx, "src", RECOVERABLE_JOIN).map_err(|e| e.to_string())? {
+                    let n = copy_join_where_message_in_main(&tx, RECOVERABLE_JOIN)
+                        .map_err(|e| format!("Copy {RECOVERABLE_JOIN} (filtered): {e}"))?;
+                    emit(
+                        app,
+                        "joins",
+                        Some(format!("Copied {RECOVERABLE_JOIN} ({n} rows)")),
+                        Some(n as u64),
+                    );
+                }
             }
-            emit(app, "core", Some(format!("Copied {t} ({n} rows)")), Some(n as u64));
-        }
 
-        emit(
-            app,
-            "attachments",
-            Some("Copying attachment rows and files…".to_string()),
-            None,
-        );
+            emit(app, "core", Some("Copying chat…".to_string()), None);
+            let chat_cols = table_column_names(&tx, "main", "chat").map_err(|e| e.to_string())?;
+            let n = copy_chat_referenced_by_joins(&tx, &chat_cols)
+                .map_err(|e| format!("Copy chat (filtered): {e}"))?;
+            chats_copied = n as u64;
+            emit(
+                app,
+                "core",
+                Some(format!("Copied chat ({n} rows)")),
+                Some(n as u64),
+            );
 
-        let attachment_cols = table_column_names(&tx, "main", ATTACHMENT).map_err(|e| e.to_string())?;
-        let att_stats = copy_attachments_phase(
-            &tx,
-            &output_dir,
-            &platform,
-            ios_backup.as_deref(),
-            req.custom_attachment_root.as_deref(),
-            &attachment_cols,
-        )?;
+            let n = copy_chat_handle_join_filtered(&tx)
+                .map_err(|e| format!("Copy chat_handle_join (filtered): {e}"))?;
+            emit(
+                app,
+                "joins",
+                Some(format!("Copied chat_handle_join ({n} rows)")),
+                Some(n as u64),
+            );
+
+            emit(app, "core", Some("Copying handle…".to_string()), None);
+            let handle_cols = table_column_names(&tx, "main", "handle").map_err(|e| e.to_string())?;
+            let n = copy_handle_referenced(&tx, &handle_cols)
+                .map_err(|e| format!("Copy handle (filtered): {e}"))?;
+            handles_copied = n as u64;
+            emit(
+                app,
+                "core",
+                Some(format!("Copied handle ({n} rows)")),
+                Some(n as u64),
+            );
+
+            emit(
+                app,
+                "attachments",
+                Some("Copying attachment rows and files…".to_string()),
+                None,
+            );
+            let attachment_cols = table_column_names(&tx, "main", ATTACHMENT).map_err(|e| e.to_string())?;
+            copy_attachments_phase(
+                &tx,
+                &output_dir,
+                &platform,
+                ios_backup.as_deref(),
+                req.custom_attachment_root.as_deref(),
+                &attachment_cols,
+                true,
+            )?
+        } else {
+            emit(app, "joins", Some("Copying join tables…".to_string()), None);
+
+            for jt in JOIN_TABLES {
+                let n = copy_join_table(&tx, jt).map_err(|e| format!("Copy join {jt}: {e}"))?;
+                emit(
+                    app,
+                    "joins",
+                    Some(format!("Copied {jt} ({n} rows)")),
+                    Some(n as u64),
+                );
+            }
+
+            if req.include_recoverable_join {
+                if table_exists(&tx, "src", RECOVERABLE_JOIN).map_err(|e| e.to_string())? {
+                    let n = copy_join_table(&tx, RECOVERABLE_JOIN)
+                        .map_err(|e| format!("Copy {RECOVERABLE_JOIN}: {e}"))?;
+                    emit(
+                        app,
+                        "joins",
+                        Some(format!("Copied {RECOVERABLE_JOIN} ({n} rows)")),
+                        Some(n as u64),
+                    );
+                }
+            }
+
+            emit(app, "core", Some("Copying handle, chat, message…".to_string()), None);
+
+            for &t in &["handle", "chat", "message"] {
+                let cols = table_column_names(&tx, "main", t).map_err(|e| e.to_string())?;
+                let n = copy_table_preserving_rowid(&tx, t, &cols).map_err(|e| format!("Copy {t}: {e}"))?;
+                match t {
+                    "handle" => handles_copied = n as u64,
+                    "chat" => chats_copied = n as u64,
+                    "message" => messages_copied = n as u64,
+                    _ => {}
+                }
+                emit(app, "core", Some(format!("Copied {t} ({n} rows)")), Some(n as u64));
+            }
+
+            emit(
+                app,
+                "attachments",
+                Some("Copying attachment rows and files…".to_string()),
+                None,
+            );
+
+            let attachment_cols = table_column_names(&tx, "main", ATTACHMENT).map_err(|e| e.to_string())?;
+            copy_attachments_phase(
+                &tx,
+                &output_dir,
+                &platform,
+                ios_backup.as_deref(),
+                req.custom_attachment_root.as_deref(),
+                &attachment_cols,
+                false,
+            )?
+        };
 
         tx.commit()
             .map_err(|e| format!("Could not commit clone transaction: {e}"))?;
@@ -525,6 +737,7 @@ fn run_clone_inner(app: &AppHandle, req: CloneBundleRequest) -> Result<CloneBund
         output_chat_db_path: Some(dest_db_path.to_string_lossy().to_string()),
         output_attachments_dir: Some(output_dir.join("Attachments").to_string_lossy().to_string()),
         error: None,
+        date_filter_applied,
         handles_copied,
         chats_copied,
         messages_copied,
@@ -547,6 +760,7 @@ pub fn clone_imessage_bundle(app: AppHandle, request: CloneBundleRequest) -> Clo
                 output_chat_db_path: None,
                 output_attachments_dir: None,
                 error: Some(e),
+                date_filter_applied: false,
                 handles_copied: 0,
                 chats_copied: 0,
                 messages_copied: 0,
@@ -561,6 +775,7 @@ pub fn clone_imessage_bundle(app: AppHandle, request: CloneBundleRequest) -> Clo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imessage_database::util::dates::get_offset;
     use rusqlite::Connection;
 
     #[test]
@@ -644,5 +859,140 @@ mod tests {
             .expect("resolved path");
         assert_eq!(resolved, blob.to_string_lossy());
         assert!(Path::new(&resolved).is_file());
+    }
+
+    #[test]
+    fn resolve_date_bounds_rejects_inverted_range() {
+        let req = CloneBundleRequest {
+            source_chat_db: String::new(),
+            output_dir: String::new(),
+            platform: "macos".to_string(),
+            ios_backup_root: None,
+            custom_attachment_root: None,
+            include_recoverable_join: false,
+            message_date_start_unix_ms: Some(2_000_000_000_000i64),
+            message_date_end_unix_ms: Some(1_000_000_000_000i64),
+        };
+        assert!(resolve_date_bounds(&req).is_err());
+    }
+
+    #[test]
+    fn filtered_copy_keeps_only_messages_in_date_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.db");
+        let dest_path = dir.path().join("dest.db");
+
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute_batch(
+                r"
+                CREATE TABLE message (guid TEXT, date INTEGER, handle_id INTEGER);
+                CREATE TABLE chat (display_name TEXT);
+                CREATE TABLE handle (id TEXT);
+                CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+                CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+                CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                CREATE TABLE attachment (filename TEXT);
+
+                INSERT INTO handle (rowid, id) VALUES (20, 'h');
+                INSERT INTO chat (rowid, display_name) VALUES (10, 'c');
+                INSERT INTO message (rowid, guid, date, handle_id) VALUES (1, 'in-range', 150, 20);
+                INSERT INTO message (rowid, guid, date, handle_id) VALUES (2, 'out-range', 50, 20);
+                INSERT INTO message (rowid, guid, date, handle_id) VALUES (3, 'null-date', NULL, 20);
+                INSERT INTO chat_message_join VALUES (10, 1), (10, 2), (10, 3);
+                INSERT INTO chat_handle_join VALUES (10, 20);
+                INSERT INTO message_attachment_join VALUES (1, 100);
+                INSERT INTO attachment (rowid, filename) VALUES (100, NULL);
+                ",
+            )
+            .unwrap();
+        }
+
+        let dest = Connection::open(&dest_path).unwrap();
+        dest.execute_batch(
+            r"
+            CREATE TABLE message (guid TEXT, date INTEGER, handle_id INTEGER);
+            CREATE TABLE chat (display_name TEXT);
+            CREATE TABLE handle (id TEXT);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            CREATE TABLE attachment (filename TEXT);
+            ",
+        )
+        .unwrap();
+
+        let lit = sql_string_literal(&src_path.canonicalize().unwrap()).unwrap();
+        dest.execute_batch(&format!("ATTACH DATABASE '{lit}' AS src")).unwrap();
+
+        let off = get_offset();
+        let start_ms = (100 + off) * 1000;
+        // Inclusive end at second 200: need (end_ms + 999) / 1000 == 200 + off
+        let end_ms = (200 + off) * 1000 - 500;
+
+        let msg_cols = table_column_names(&dest, "main", "message").unwrap();
+        let n = copy_message_with_date_filter(
+            &dest,
+            &msg_cols,
+            Some(100),
+            Some(200),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+
+        for jt in JOIN_TABLES_BY_MESSAGE_ID {
+            copy_join_where_message_in_main(&dest, jt).unwrap();
+        }
+        let chat_cols = table_column_names(&dest, "main", "chat").unwrap();
+        copy_chat_referenced_by_joins(&dest, &chat_cols).unwrap();
+        copy_chat_handle_join_filtered(&dest).unwrap();
+        let handle_cols = table_column_names(&dest, "main", "handle").unwrap();
+        copy_handle_referenced(&dest, &handle_cols).unwrap();
+
+        let att_cols = table_column_names(&dest, "main", ATTACHMENT).unwrap();
+        copy_attachments_phase(
+            &dest,
+            dir.path(),
+            &Platform::macOS,
+            None,
+            None,
+            &att_cols,
+            true,
+        )
+        .unwrap();
+
+        let mc: i64 = dest
+            .query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mc, 1);
+        let g: String = dest
+            .query_row("SELECT guid FROM message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(g, "in-range");
+
+        let jc: i64 = dest
+            .query_row("SELECT COUNT(*) FROM chat_message_join", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jc, 1);
+
+        let ac: i64 = dest
+            .query_row("SELECT COUNT(*) FROM attachment", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ac, 1);
+
+        // Sanity: request conversion matches the bounds used above
+        let req = CloneBundleRequest {
+            source_chat_db: String::new(),
+            output_dir: String::new(),
+            platform: "macos".to_string(),
+            ios_backup_root: None,
+            custom_attachment_root: None,
+            include_recoverable_join: false,
+            message_date_start_unix_ms: Some(start_ms),
+            message_date_end_unix_ms: Some(end_ms),
+        };
+        let b = resolve_date_bounds(&req).unwrap().unwrap();
+        assert_eq!(b.0, Some(100));
+        assert_eq!(b.1, Some(200));
     }
 }
