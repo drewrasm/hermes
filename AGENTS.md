@@ -1,0 +1,39 @@
+# Agent guide
+
+Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust backend, UI later.
+
+## Before you start
+
+1. Read `GLOSSARY.md`: terms, how things work today, and why decisions were made.
+2. Find your issue on the [project board](https://github.com/users/drewrasm/projects/2). Work is grouped into epics (issues labeled `epic`). Only issues in **Now** are in scope.
+3. Screens are designed on the [Hermes canvas](https://claude.ai/artifact/JqWfivUxD4NMVXWZysX1Mf). Follow it for anything user-facing.
+
+## Rules
+
+- **Never write to `chat.db`** or anything under `~/Library/Messages`. Read only, and read from a snapshot where possible.
+- **Never commit real message data**: no `chat.db`, snapshots, archives, attachments, contact names or numbers, not even in tests or fixtures. Tests build their own synthetic databases.
+- Put logic in `hermes-core`. `hermes-cli` only parses arguments and prints.
+- Key stored data on Apple `guid`s, never on ROWIDs or `imessage-database`'s computed group IDs.
+- Keep `imessage-database` pinned to an exact version. Upgrading is its own PR.
+- When you make or change a decision, or a term's meaning changes, update `GLOSSARY.md` in the same PR.
+- New open questions go on the board as issues (label `decision` or `backlog`), not as TODO comments.
+
+## Commands
+
+```sh
+cargo build
+cargo test
+cargo fmt --all
+cargo clippy --all-targets -- -D warnings
+cargo run -p hermes-cli -- doctor     # can we read chat.db?
+```
+
+Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.
+
+## Layout
+
+```
+crates/hermes-core/   all logic (source access today; snapshot, ingest, store, read API next)
+crates/hermes-cli/    the `hermes` binary, a thin wrapper
+GLOSSARY.md           terms, current behavior, decisions
+```

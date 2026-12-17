@@ -1,0 +1,98 @@
+# Hermes glossary
+
+What words mean in this project, how things work today, and why decisions were made.
+Agents: read this before working, and update it in the same PR when a term, behavior or decision changes.
+
+- Designs: [Hermes canvas](https://claude.ai/artifact/JqWfivUxD4NMVXWZysX1Mf) (source of truth for screens)
+- Work: [project board](https://github.com/users/drewrasm/projects/2)
+
+## Terms
+
+### Hermes
+
+- **Hermes**: a Mac app that keeps a private, local copy of all your iMessages so you can clear old messages from your iPhone and iCloud without losing them.
+- **Archive**: Hermes' own copy of your messages: the Hermes database plus the copied attachment files, in a folder the user chooses. Nothing is uploaded.
+- **Hermes database**: our SQLite database inside the archive. Its schema is ours, not Apple's (#8).
+- **Source**: where messages are read from. Today that's `chat.db`; later possibly an iPhone backup.
+- **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7).
+- **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
+- **Sync**: snapshot plus ingest of only what changed since last time. Runs in the background (#11).
+- **Verify**: proving every message and attachment in the source is in the archive (#10).
+- **Safe to free up**: what Hermes tells the user only after verify passes with nothing missing. Never shown while iCloud-only items are missing (#28).
+- **Doctor**: diagnostics about the source and archive, such as access and counts (`hermes doctor`).
+
+### Apple's data
+
+- **`chat.db`**: the SQLite database Messages keeps at `~/Library/Messages/chat.db`. Apple's, live, constantly written to (WAL mode). Hermes only reads it.
+- **Attachments folder**: `~/Library/Messages/Attachments`, where the files `chat.db` points to live. Some referenced files are missing (expired, offloaded to iCloud, or never downloaded).
+- **Full Disk Access (FDA)**: the macOS permission needed to read `chat.db` and the Contacts database. Without it, opening the file fails with "permission denied". Granted per app in System Settings > Privacy & Security > Full Disk Access.
+- **iCloud-only**: messages or attachments that exist in iCloud but not on this Mac. Hermes cannot read them; the user has to download them first (Messages > conversation Info > download attachments) (#28).
+- **guid**: Apple's globally unique ID for a message, chat or attachment. Stable across syncs and devices. Hermes keys its own data on these.
+- **ROWID**: SQLite's row number in `chat.db`. Not stable across devices; don't use it as an identity.
+- **Handle**: one address (phone number or email) on one service. One person can have many handles.
+- **Chat**: one row in Apple's `chat` table. A single conversation can be split across several chats (different services, duplicates).
+- **Conversation**: what the user sees as one thread: chats merged after deduplication.
+- **Participant group**: handles that belong to the same person (same address, same `person_centric_id`, or same Contacts card).
+- **Representative chat**: the one chat picked to name a merged conversation.
+- **Orphaned message**: a message not linked to any chat. Kept, not dropped.
+- **Recoverable message**: a "recently deleted" message still in Apple's 30-day recovery collection.
+- **Tapback**: a reaction (heart, thumbs up, emoji, sticker) on a message or one part of it.
+- **Multi-part message / component**: one message bubble group made of several parts (text, attachments, stickers). Replies and tapbacks can target a specific part.
+- **Expressive / effect**: bubble or screen effects (slam, confetti).
+- **Service**: how a message was sent: iMessage, SMS, MMS, RCS or Satellite.
+
+### Libraries
+
+- **`imessage-database`**: Rust crate (by ReagentX, part of `imessage-exporter`) that reads `chat.db` read-only and decodes Apple's formats into Rust types. Pinned to `=5.0.1`.
+- **`imessage-exporter`**: the CLI from the same project that writes txt/html exports. A binary only; we don't depend on it.
+- **Capabilities**: `imessage-database`'s probe of which columns and tables this `chat.db` has (`Capabilities::determine`). Every message query needs it.
+- **QueryContext**: `imessage-database`'s filter for message queries (dates, chats).
+- **typedstream / `attributedBody`**: Apple's binary format for message bodies (text, formatting, parts). Decoded by the crate.
+- **Message type tiers**: from the canvas. Tier 1 = types rendered fully in v1; Tier 2 = shown as cards; Tier 3 = fallback for anything unknown.
+
+## How it works today
+
+- Cargo workspace with two crates:
+  - `crates/hermes-core`: all logic. Today it has `source`, which finds `chat.db` and checks whether it's readable.
+  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check only).
+- No snapshot, ingest, archive or app yet. Those are #7–#11.
+
+Planned flow:
+
+```
+chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)──▶ Hermes database + attachments ──read API──▶ app / CLI
+```
+
+## Decisions
+
+Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-16: Logic in a library, CLI as a thin wrapper
+
+- **Chose**: `hermes-core` (library) holds everything; `hermes-cli` and the app both call it.
+- **Why**: every step can be run and tested from the terminal by people and agents before any UI exists; the app gets typed results instead of parsing CLI output; the CLI doubles as the background sync job.
+- **Rejected**: the app shelling out to CLIs (process management, output parsing, worse errors).
+
+### 2026-12-16: Hermes keeps its own database, not a view over `chat.db`
+
+- **Chose**: copy everything into our own SQLite database and attachment store.
+- **Why**: the point of Hermes is that the user can delete messages from their iPhone and iCloud afterwards, so `chat.db` will stop having them. We also need our own search index, health checks and verification.
+- **Rejected**: reading `chat.db` live; keeping `imessage-exporter`'s txt/html output as the archive (no search, no incremental updates; the exporter refuses to write into a folder that already has exports).
+
+### 2026-12-16: Identity is Apple's guid
+
+- **Chose**: key messages, chats and attachments on Apple `guid`s.
+- **Why**: `imessage-database`'s deduplicated conversation IDs "can change when the data or supplied relationships change" (upstream docs), and ROWIDs aren't stable across devices.
+
+### 2026-12-16: Pin `imessage-database` to an exact version
+
+- **Chose**: `=5.0.1`.
+- **Why**: its API changed heavily in 5.0 (iterators replaced callbacks; see upstream `docs/migration/speckled-clarkia`) and it targets the latest macOS. Upgrades should be deliberate, with a re-check against a real `chat.db`.
+
+### Open
+
+- **License** (#5): `imessage-database` is GPL-3.0, so linking it makes Hermes GPL-3.0. Fine while private; matters if released.
+- **How much raw data to keep** (#8): proposal is to keep raw body/payload blobs so a newer parser can re-read old messages after `chat.db` is gone.
+- **Incremental sync approach** (#11).
+- **App shell**: the earlier prototype used Tauri; not formally decided yet.
+- Display decisions: #12–#17.
