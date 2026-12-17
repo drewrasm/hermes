@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use hermes_core::source::{self, Access};
+use hermes_core::source::{self, Access, format_file_size};
 
 /// Hermes: a private, local archive of your iMessages.
 #[derive(Parser)]
@@ -13,7 +13,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check that Hermes can read the Messages database.
+    /// Check that Hermes can read the Messages database, and summarize it.
     Doctor {
         /// Path to chat.db (default: ~/Library/Messages/chat.db)
         #[arg(long)]
@@ -33,14 +33,12 @@ fn doctor(db: Option<PathBuf>) -> ExitCode {
         return ExitCode::FAILURE;
     };
     println!("Messages database: {}", path.display());
+
     match source::check_access(&path) {
-        Access::Readable => {
-            println!("Access: OK");
-            ExitCode::SUCCESS
-        }
+        Access::Readable => println!("Access: OK"),
         Access::Missing => {
             println!("Access: not found");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
         Access::Denied => {
             println!("Access: denied");
@@ -48,10 +46,39 @@ fn doctor(db: Option<PathBuf>) -> ExitCode {
                 "Grant Full Disk Access to the app running Hermes in \
                  System Settings > Privacy & Security > Full Disk Access."
             );
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
-        Access::Other(why) => {
-            println!("Access: failed ({why})");
+        Access::Unusable(why) => {
+            println!("Access: unusable\n{why}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    match source::report(&path) {
+        Ok(r) => {
+            println!("Database size: {}", format_file_size(r.db_size_bytes));
+            println!("Messages: {}", r.messages.total_messages);
+            println!("  not in any chat: {}", r.messages.messages_without_chat);
+            if let Some(n) = r.messages.recoverable_messages {
+                println!("  recently deleted, recoverable: {n}");
+            }
+            println!("Handles: {}", r.handles.total_handles);
+            println!("Attachments: {}", r.attachments.total_attachments);
+            println!(
+                "  referenced: {}, on disk: {}",
+                format_file_size(r.attachments.total_bytes_referenced),
+                format_file_size(r.attachments.total_bytes_on_disk)
+            );
+            println!(
+                "  missing files: {} (no path: {}, file not found: {})",
+                r.attachments.missing_files,
+                r.attachments.no_path_provided,
+                r.attachments.no_file_located()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("Could not summarize the database: {why}");
             ExitCode::FAILURE
         }
     }

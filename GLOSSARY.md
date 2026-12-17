@@ -53,8 +53,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 ## How it works today
 
 - Cargo workspace with two crates:
-  - `crates/hermes-core`: all logic. Today it has `source`, which finds `chat.db` and checks whether it's readable.
-  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check only).
+  - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), maps the library's errors to `Access` (`Readable`, `Missing`, `Denied`, `Unusable`) and counts what's inside with the library's `run_diagnostic` functions.
+  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files).
 - No snapshot, ingest, archive or app yet. Those are #7–#11.
 
 Planned flow:
@@ -66,6 +66,12 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-16: Reuse `imessage-database` before writing our own
+
+- **Chose**: for anything about Apple's data (finding and opening `chat.db`, telling "missing" from "not a database" from "Full Disk Access denied", schema probing, counts, attachment paths, platform detection, dates, file sizes), call the crate. Our code only translates its results into types the app can switch on.
+- **Why**: the crate already handles macOS and iOS-backup edge cases and tracks Apple's format changes. A first draft of `source::check_access` used `File::open`; it would have reported a directory as readable, and it couldn't tell a non-database or a non-Messages database from a good one.
+- **Gaps we know of** (the crate doesn't cover these, so we write them): consistent snapshot of a live database (needs rusqlite's `backup` feature, which the crate doesn't enable), our own schema, ingest of attachment files, verify, incremental sync.
 
 ### 2026-12-16: Logic in a library, CLI as a thin wrapper
 

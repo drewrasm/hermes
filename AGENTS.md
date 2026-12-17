@@ -12,6 +12,7 @@ Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust
 
 - **Never write to `chat.db`** or anything under `~/Library/Messages`. Read only, and read from a snapshot where possible.
 - **Never commit real message data**: no `chat.db`, snapshots, archives, attachments, contact names or numbers, not even in tests or fixtures. Tests build their own synthetic databases.
+- Before writing code that reads, parses or checks Apple's data, look in `imessage-database` first (see `GLOSSARY.md` > Decisions). Don't reimplement what it already does.
 - Put logic in `hermes-core`. `hermes-cli` only parses arguments and prints.
 - Key stored data on Apple `guid`s, never on ROWIDs or `imessage-database`'s computed group IDs.
 - Keep `imessage-database` pinned to an exact version. Upgrading is its own PR.
@@ -33,7 +34,7 @@ Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal
 ## Layout
 
 ```
-crates/hermes-core/   all logic (source access today; snapshot, ingest, store, read API next)
+crates/hermes-core/   all logic (source access and diagnostics today; snapshot, ingest, store, read API next)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
 GLOSSARY.md           terms, current behavior, decisions
 ```
