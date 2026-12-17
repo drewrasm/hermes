@@ -67,6 +67,13 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 
 Newest first. Each one says what we chose, why, and what we rejected.
 
+### 2026-12-16: GPL-3.0-or-later, public repo (closes #5)
+
+- **Chose**: license Hermes under GPL-3.0-or-later and make the repo public.
+- **Why**: `imessage-database` is GPL-3.0, so a program that links it has to be GPL-3.0-compatible when distributed. Publishing the source under GPL is the simplest way to comply. It also lets us use free review tooling (CodeRabbit) on a public repo.
+- **Rejected**: writing our own `chat.db` parser to avoid the GPL (large effort, and we'd lose upstream's tracking of Apple's format changes); staying private (doesn't remove the constraint, only delays it).
+- **Consequence**: a closed-source or App Store release would need the parser replaced first. Keep real message data and personal details out of the repo (see `AGENTS.md`); history is public.
+
 ### 2026-12-16: Reuse `imessage-database` before writing our own
 
 - **Chose**: for anything about Apple's data (finding and opening `chat.db`, telling "missing" from "not a database" from "Full Disk Access denied", schema probing, counts, attachment paths, platform detection, dates, file sizes), call the crate. Our code only translates its results into types the app can switch on.
@@ -97,7 +104,6 @@ Newest first. Each one says what we chose, why, and what we rejected.
 
 ### Open
 
-- **License** (#5): `imessage-database` is GPL-3.0, so linking it makes Hermes GPL-3.0. Fine while private; matters if released.
 - **How much raw data to keep** (#8): proposal is to keep raw body/payload blobs so a newer parser can re-read old messages after `chat.db` is gone.
 - **Incremental sync approach** (#11).
 - **App shell**: the earlier prototype used Tauri; not formally decided yet.

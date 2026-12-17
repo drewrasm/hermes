@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  high_level_summary: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/Cargo.lock"
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        Hermes reads Apple's chat.db and keeps its own archive. Flag:
+        - any code that writes to chat.db or anything under ~/Library/Messages (it must be read-only)
+        - real message data, phone numbers, emails or names in code, tests or fixtures (tests must use synthetic databases)
+        - code that reimplements something the `imessage-database` crate already provides (opening chat.db, error classification, schema probing, diagnostics, path resolution, date or size formatting)
+        - stored data keyed on ROWIDs or the crate's computed group IDs instead of Apple guids
+        - logic in hermes-cli that belongs in hermes-core (the CLI should only parse arguments and print)
+    - path: "GLOSSARY.md"
+      instructions: "Check that new terms, behavior and decisions match the code in the same PR."

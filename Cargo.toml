@@ -6,7 +6,7 @@ members = ["crates/hermes-core", "crates/hermes-cli"]
 version = "0.1.0"
 edition = "2024"
 publish = false
-# License intentionally unset until issue #5 is decided.
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 hermes-core = { path = "crates/hermes-core" }
