@@ -10,6 +10,14 @@
 /archive/
 /snapshots/
 
+# Frontend / Tauri (for when the app lands)
+node_modules
+dist
+dist-ssr
+*.local
+*.log
+src-tauri/target
+
 # OS / editors
 .DS_Store
 .idea/

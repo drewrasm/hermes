@@ -29,11 +29,9 @@ pub fn default_chat_db() -> Option<PathBuf> {
     default_db_path()
 }
 
-/// Whether Hermes can read the source database.
+/// Why Hermes could not read the source database.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Access {
-    /// Opened, and it is a Messages database.
-    Readable,
+pub enum AccessError {
     /// Nothing at that path.
     Missing,
     /// The OS refused. On macOS this almost always means Full Disk Access
@@ -45,26 +43,28 @@ pub enum Access {
     Unusable(String),
 }
 
-/// Open `path` the way the rest of Hermes will and report what happened.
-pub fn check_access(path: &Path) -> Access {
+/// Open the source read-only and confirm it is a Messages database.
+///
+/// Hands back the open connection so callers don't have to open (and probe)
+/// a live, constantly-written database twice.
+pub fn connect(path: &Path) -> Result<Connection, AccessError> {
     match open(path) {
-        Ok(_) => Access::Readable,
-        Err(TableError::CannotConnect(why)) => match why {
-            TableConnectError::DoesNotExist(..) => Access::Missing,
-            TableConnectError::Permissions(_) => Access::Denied,
+        Ok(db) => Ok(db),
+        Err(TableError::CannotConnect(why)) => Err(match why {
+            TableConnectError::DoesNotExist(..) => AccessError::Missing,
+            TableConnectError::Permissions(_) => AccessError::Denied,
             TableConnectError::Inaccessible(_, ref io)
                 if io.kind() == std::io::ErrorKind::PermissionDenied =>
             {
-                Access::Denied
+                AccessError::Denied
             }
-            other => Access::Unusable(other.to_string()),
-        },
-        Err(other) => Access::Unusable(other.to_string()),
+            other => AccessError::Unusable(other.to_string()),
+        }),
+        Err(other) => Err(AccessError::Unusable(other.to_string())),
     }
 }
 
-/// Open the source read-only and confirm it is a Messages database.
-pub fn open(path: &Path) -> Result<Connection, TableError> {
+fn open(path: &Path) -> Result<Connection, TableError> {
     let db = get_connection(path)?;
     // Fails with `NotMessagesDatabase` if the `message` table is missing.
     Capabilities::determine(&db)?;
@@ -82,58 +82,72 @@ pub struct Report {
 
 /// Count messages, handles and attachments (including how many attachment
 /// files are missing from disk) without changing anything.
-pub fn report(path: &Path) -> Result<Report, TableError> {
-    let db = open(path)?;
+///
+/// `db` is the connection from [`connect`] for `path`. Attachment paths in
+/// `chat.db` start with `~/Library/Messages/...`, so by default they are looked
+/// up in the current user's Messages folder, even if `path` is a snapshot.
+/// Pass `attachment_root` when the files live elsewhere (another Mac, an
+/// external drive).
+pub fn report(
+    db: &Connection,
+    path: &Path,
+    attachment_root: Option<&str>,
+) -> Result<Report, TableError> {
     let platform = Platform::determine(path)?;
     Ok(Report {
         db_size_bytes: get_db_size(path)?,
-        handles: Handle::run_diagnostic(&db)?,
-        messages: Message::run_diagnostic(&db)?,
-        attachments: Attachment::run_diagnostic(&db, path, &platform, None)?,
+        handles: Handle::run_diagnostic(db)?,
+        messages: Message::run_diagnostic(db)?,
+        attachments: Attachment::run_diagnostic(db, path, &platform, attachment_root)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hermes-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use tempfile::TempDir;
 
     #[test]
     fn missing_path_is_missing() {
-        let dir = temp("missing");
-        assert_eq!(check_access(&dir.join("chat.db")), Access::Missing);
+        let dir = TempDir::new().unwrap();
+        assert_eq!(
+            connect(&dir.path().join("chat.db")).unwrap_err(),
+            AccessError::Missing
+        );
     }
 
     #[test]
     fn directory_is_unusable() {
-        let dir = temp("dir");
-        assert!(matches!(check_access(&dir), Access::Unusable(_)));
+        let dir = TempDir::new().unwrap();
+        assert!(matches!(
+            connect(dir.path()).unwrap_err(),
+            AccessError::Unusable(_)
+        ));
     }
 
     #[test]
     fn non_sqlite_file_is_unusable() {
-        let dir = temp("junk");
-        let file = dir.join("chat.db");
-        fs::write(&file, b"not a database").unwrap();
-        assert!(matches!(check_access(&file), Access::Unusable(_)));
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("chat.db");
+        std::fs::write(&file, b"not a database").unwrap();
+        assert!(matches!(
+            connect(&file).unwrap_err(),
+            AccessError::Unusable(_)
+        ));
     }
 
     #[test]
     fn sqlite_without_message_table_is_unusable() {
-        let dir = temp("empty-sqlite");
-        let file = dir.join("chat.db");
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("chat.db");
         Connection::open(&file)
             .unwrap()
             .execute_batch("CREATE TABLE other (id INTEGER);")
             .unwrap();
-        assert!(matches!(check_access(&file), Access::Unusable(_)));
+        assert!(matches!(
+            connect(&file).unwrap_err(),
+            AccessError::Unusable(_)
+        ));
     }
 
     #[test]

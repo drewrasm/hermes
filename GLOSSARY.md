@@ -53,8 +53,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 ## How it works today
 
 - Cargo workspace with two crates:
-  - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), maps the library's errors to `Access` (`Readable`, `Missing`, `Denied`, `Unusable`) and counts what's inside with the library's `run_diagnostic` functions.
-  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files).
+  - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
+  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
 - No snapshot, ingest, archive or app yet. Those are #7–#11.
 
 Planned flow:

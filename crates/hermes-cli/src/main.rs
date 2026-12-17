@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use hermes_core::source::{self, Access, format_file_size};
+use hermes_core::source::{self, AccessError, format_file_size};
 
 /// Hermes: a private, local archive of your iMessages.
 #[derive(Parser)]
@@ -18,43 +18,51 @@ enum Command {
         /// Path to chat.db (default: ~/Library/Messages/chat.db)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Folder holding the attachment files, if not ~/Library/Messages
+        /// (another Mac or an external drive)
+        #[arg(long)]
+        attachment_root: Option<String>,
     },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Doctor { db } => doctor(db),
+        Command::Doctor {
+            db,
+            attachment_root,
+        } => doctor(db, attachment_root),
     }
 }
 
-fn doctor(db: Option<PathBuf>) -> ExitCode {
+fn doctor(db: Option<PathBuf>, attachment_root: Option<String>) -> ExitCode {
     let Some(path) = db.or_else(source::default_chat_db) else {
         eprintln!("Could not find your home directory; pass --db <path>.");
         return ExitCode::FAILURE;
     };
     println!("Messages database: {}", path.display());
 
-    match source::check_access(&path) {
-        Access::Readable => println!("Access: OK"),
-        Access::Missing => {
-            println!("Access: not found");
+    let conn = match source::connect(&path) {
+        Ok(conn) => conn,
+        Err(AccessError::Missing) => {
+            eprintln!("Access: not found");
             return ExitCode::FAILURE;
         }
-        Access::Denied => {
-            println!("Access: denied");
-            println!(
+        Err(AccessError::Denied) => {
+            eprintln!("Access: denied");
+            eprintln!(
                 "Grant Full Disk Access to the app running Hermes in \
                  System Settings > Privacy & Security > Full Disk Access."
             );
             return ExitCode::FAILURE;
         }
-        Access::Unusable(why) => {
-            println!("Access: unusable\n{why}");
+        Err(AccessError::Unusable(why)) => {
+            eprintln!("Access: unusable\n{why}");
             return ExitCode::FAILURE;
         }
-    }
+    };
+    println!("Access: OK");
 
-    match source::report(&path) {
+    match source::report(&conn, &path, attachment_root.as_deref()) {
         Ok(r) => {
             println!("Database size: {}", format_file_size(r.db_size_bytes));
             println!("Messages: {}", r.messages.total_messages);
@@ -78,7 +86,7 @@ fn doctor(db: Option<PathBuf>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(why) => {
-            println!("Could not summarize the database: {why}");
+            eprintln!("Could not summarize the database: {why}");
             ExitCode::FAILURE
         }
     }
