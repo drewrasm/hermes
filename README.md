@@ -1,8 +1,9 @@
-# Tauri + React + Typescript
+# Hermes
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+The undying catalog of your iMessages.
 
-## Recommended IDE Setup
+A private Mac app that keeps a local copy of your iMessages so you can free up iCloud without losing anything.
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
-# hermes
+Status: starting over. Planning in progress.
+
+The previous prototype (Tauri + React) is preserved at the git tag `pre-reset-2026-12-16`.
