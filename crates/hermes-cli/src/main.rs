@@ -18,8 +18,10 @@ enum Command {
         /// Path to chat.db (default: ~/Library/Messages/chat.db)
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Folder holding the attachment files, if not ~/Library/Messages
-        /// (another Mac or an external drive)
+        /// Messages folder to use in place of ~/Library/Messages, if the
+        /// attachments live elsewhere (another Mac or an external drive).
+        /// It must contain the `Attachments/` folder: for files in
+        /// /tmp/export/Attachments, pass /tmp/export
         #[arg(long)]
         attachment_root: Option<String>,
     },
