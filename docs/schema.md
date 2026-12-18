@@ -1,0 +1,198 @@
+# Hermes database schema
+
+Design for [#8](https://github.com/drewrasm/hermes/issues/8), agreed table by table. The DDL is
+[`0001_initial.sql`](../crates/hermes-core/migrations/0001_initial.sql), loaded in tests by
+`crates/hermes-core/src/schema.rs` with made-up rows only. [`GLOSSARY.md`](../GLOSSARY.md) has the
+short version of each decision.
+
+Ingest (#9), verify (#10) and sync (#11) aren't built yet. Rules marked **ingest** below are for
+them to follow; the schema alone doesn't enforce them.
+
+## Two layers
+
+- **Raw tables** (`message_raw`, `chat_raw`, `attachment_raw`): Apple's rows as we found them, one
+  per guid, plus sync tracking. Only ingest, sync, verify and re-parse read them.
+- **Our model** (everything else): what the app shows and queries, shaped for us.
+
+So we do keep a copy of Apple's rows, but the app never depends on their shape.
+
+```
+participant ◀─ handle ◀─ chat_participant ─▶ chat ─▶ conversation      chat ─ chat_raw
+                                              ▲ └─ chat_link
+message ─▶ chat, handle                       │                        message ─ message_raw
+  ├─ message_part ─ message_revision          │                        reaction ─ message_raw
+  ├─ message_link                             │                        attachment ─ attachment_raw
+  ├─ message_attachment ─▶ attachment ─▶ file_blob
+  └─ message_fts                    ▲
+reaction ─▶ chat, handle, (sticker) ┘        ingest_run: one row per ingest or sync
+```
+
+## Raw tables
+
+Each has `row_json` (every non-blob column of Apple's row), Apple's blobs as real columns, and
+tracking: `source_state`, `first_seen_run_id`, `last_seen_run_id`, `parse_version`, `parse_error`.
+
+**Why keep raw data**: the parsed fields are the crate's reading of formats Apple keeps changing.
+Once the user clears their iPhone we can't fetch the originals again, so a parsing bug would be
+permanent.
+
+**Why JSON for the other columns**: a later crate version may need a field we don't use today, and
+new Apple columns need no migration.
+
+**One raw row per Apple row, tapbacks included**, so sync and verify compare one list of guids.
+`message_raw` also stores the chat and handles as our ids, because Apple's row names handles by
+ROWID and that means nothing once the source is gone.
+
+### Expected shape (ingest)
+
+Unexpected fields must not break us, and missing fields must not go unnoticed. Before writing
+anything, compare the source's columns with a list kept in code:
+
+| Found | Then |
+|---|---|
+| Unknown column | Keep it in the JSON, report it, continue |
+| Optional column missing | Report it, continue |
+| Required column missing (`guid`, `date`, ...) | Stop with a clear error, write nothing |
+
+The columns seen are saved in `ingest_run.source_columns`, which tells an empty field from one that
+didn't exist. `Capabilities` already probes what the crate needs; use it for that part.
+
+Each row is then read into a typed struct with `serde_json` (added with #9). Unknown fields go to an
+`extra` map. If a known field has the wrong type, the raw row is still saved with `parse_error` set,
+and the run continues. A blob in a column we don't expect can't go in JSON as is; ingest must report
+it, not drop it silently.
+
+### Re-parsing
+
+The crate can only parse from a `chat.db`-shaped database (`parse_body` is private). So a re-parse
+builds a temporary one from the raw tables and runs the crate over it, for rows whose
+`parse_version` is old. `parse_version` is our own counter, bumped when the crate or our mapping
+changes; it is separate from the schema version.
+
+## Identity
+
+- Apple's `guid` for messages, reactions, chats and attachments; `(address, service)` for handles.
+- Integer `*_id` keys are local to the archive. FTS5 needs an integer rowid, and they keep foreign
+  keys small. They are never Apple's ROWIDs and never exported.
+- Replies and reactions name their target by guid **without a foreign key**: the target may be gone
+  from the source, or arrive later.
+- Times are Unix milliseconds, converted by the crate's date helpers. Ties sort by `message_id`.
+
+## People and conversations
+
+- `handle`: one address on one service. `participant`: one person, from the crate's `HandleGroups`.
+- `chat`: Apple's chats, never merged. `conversation`: one thread in the app, from
+  `ChatToHandle::dedupe`. Its message count and last-message time are refreshed each sync.
+- `chat_link`: chats Apple itself says are the same (`chat_lookup`). `dedupe` takes one canonical
+  chat per linked set, so ingest collapses the pairs before calling it.
+- The crate's group ids change between runs, so we keep our own.
+
+**Merge rules (ingest)**, for both people and conversations:
+
+- Run the merge on **our** rows, not the snapshot. The source may already have dropped some.
+- Match each group to existing ids by shared members. The oldest id survives.
+- `merged_into` points straight at the final survivor, never through a chain.
+- If a group splits, the part with the oldest member keeps the id.
+
+Merging never changes `handle` or `chat` rows apart from which person or conversation they point to,
+so it can always be redone.
+
+**Limit**: Apple stopped issuing `person_centric_id` to new senders, so a person's phone and email
+usually stay two people. Matching them through Contacts is #32, as are display names.
+
+## Messages
+
+- `message` has only what the app shows and queries. Group renames, app cards and effects are
+  still in `message_raw`; #12–#17 decide which of them become columns.
+- `message_part` is one bubble. Replies, reactions and attachments point at one.
+- `message_revision` is Apple's own edit history for a bubble.
+- `message_link` holds URLs from previews and text.
+- `reaction` keeps every add and remove. Working out what a message shows now is the read API's job.
+  Votes and other messages that point at a message are `kind = 'other'` in `message`.
+
+### How changes land (feeds #11)
+
+| In the source | In the archive |
+|---|---|
+| Edit (same guid) | Update the raw row and parsed rows, add `message_revision` rows |
+| Read or delivered later | Update the raw row and the times |
+| Tapback removed | A new `reaction` row with `is_removal = 1` |
+| Deleted by the user | `source_state` becomes `recoverable`, then `gone`. Nothing is removed |
+| **Unsent by the sender** | Content is removed: see below |
+
+Old rows change, and ROWIDs differ between devices, so sync can't just read past the last ROWID.
+Mark rows `gone` only after a run that read the whole source.
+
+### Unsent content is removed
+
+If we saved a message before it was unsent, ingest removes its text, revisions, links, search row
+and attachments, and overwrites the raw row. Apple only allows this for about two minutes, so it
+will be rare.
+
+`secure_delete` and FTS5's `secure-delete` are on, so the bytes leave the database file too; a test
+checks this. In WAL mode the old pages also stay in the `-wal` file until a checkpoint.
+
+## Attachments
+
+- Files live at `<archive>/blobs/<2 hex>/<sha256>.<ext>`. The extension lets Quick Look open them
+  without Hermes; it must be 1–10 lowercase letters or digits, or it's left off. The same bytes are
+  stored once, with the first extension seen.
+- Ingest writes to a temporary file while hashing, then renames, then inserts the row.
+- Every Apple attachment gets a row, with `copy_status`:
+
+| Status | Meaning |
+|---|---|
+| `stored` | We have the file |
+| `missing` | No path, or nothing there: in iCloud, expired, or never downloaded |
+| `unreadable` | It's there but reading failed |
+
+- Each sync retries the last two, so downloading from iCloud heals the row. Verify must not say
+  "safe to free up" while `v_attachment_problem` has rows (#28).
+- `message_attachment.part_index` says which bubble. Match on the file-transfer guid: the crate
+  says Apple's join order isn't reliable.
+- Very old databases have no attachment guid. Those get
+  `hermes:<message guid>:<position>` and are marked by the prefix.
+- Files nothing refers to (`v_unreferenced_blob`) are deleted after a **successful** sync only.
+
+## Search
+
+`message_fts` indexes text, subject, and `extras` (attachment names, link titles). Ingest writes it
+with the message; triggers can't, because `extras` spans tables. It can be rebuilt at any time.
+
+| Search | Works? |
+|---|---|
+| Prefixes ("lunc"), accents ("cafe" finds "café") | Yes |
+| Emoji | Yes, if a space or punctuation precedes it ("nice🎉" is one word) |
+| Middle of a word ("irthd") | No. A trigram index would do it, for more space |
+| A word inside a Japanese or Chinese sentence | No |
+
+## Versions and migrations
+
+- `PRAGMA user_version` is the schema version. Migrations are embedded SQL, forward only, each in
+  one transaction with its version bump. `0001` can change until the first release.
+- `migrate` refuses an archive from a newer Hermes, and any non-empty database without our
+  `application_id`. That includes `chat.db`, which we must never write to.
+
+## SQLite, unencrypted
+
+SQLite is one file with no server, has search built in, will be readable for decades, and already
+comes with the crate (which also sets its version). DuckDB is built for analytics rather than many
+small updates; Postgres would need a server on the user's Mac.
+
+v1 isn't encrypted and relies on FileVault. The archive can live on a drive FileVault doesn't cover,
+so the app should warn about that. Encryption is #33.
+
+## Gaps in `imessage-database` 5.0.1
+
+- `Chat` has no `guid` and `Handle` has no `service`. Reading whole rows for the raw tables covers
+  chats; handles need a small query.
+- `Message` doesn't expose `attributedBody` or `message_summary_info` bytes; `open_blob` reads them.
+
+## To check against a real `chat.db`
+
+These need real data, and none blocks the schema:
+
+1. How large `payload_data` gets, and whether `message_raw` should be compressed.
+2. What `transfer_state` and `ck_sync_state` mean, and if they tell "in iCloud" from "gone" (#28).
+3. How Apple orders a reaction being added, switched and removed.
+4. Whether Apple's own row still holds the original text after an unsend.
