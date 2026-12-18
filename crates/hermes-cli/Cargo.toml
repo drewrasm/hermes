@@ -1,0 +1,15 @@
+[package]
+name = "hermes-cli"
+description = "Command-line interface for Hermes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hermes"
+path = "src/main.rs"
+
+[dependencies]
+hermes-core.workspace = true
+clap.workspace = true

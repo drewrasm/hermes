@@ -1,0 +1,13 @@
+[package]
+name = "hermes-core"
+description = "Snapshot, ingest, store and read iMessage data for Hermes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+imessage-database.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
