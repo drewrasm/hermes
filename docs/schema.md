@@ -11,7 +11,8 @@ them to follow; the schema alone doesn't enforce them.
 ## Two layers
 
 - **Raw tables** (`message_raw`, `chat_raw`, `attachment_raw`): Apple's rows as we found them, one
-  per guid, plus sync tracking. Only ingest, sync, verify and re-parse read them.
+  per guid, plus sync tracking. `message_chat_raw` and `message_attachment_raw` hold the links
+  between them. Only ingest, sync, verify and re-parse read them.
 - **Our model** (everything else): what the app shows and queries, shaped for us.
 
 So we do keep a copy of Apple's rows, but the app never depends on their shape.
@@ -25,12 +26,16 @@ message ─▶ chat, handle                       │                        mes
   ├─ message_attachment ─▶ attachment ─▶ file_blob
   └─ message_fts                    ▲
 reaction ─▶ chat, handle, (sticker) ┘        ingest_run: one row per ingest or sync
+
+message_raw ◀─ message_chat_raw ─▶ chat_raw
+message_raw ◀─ message_attachment_raw ─▶ attachment_raw
 ```
 
 ## Raw tables
 
-Each has `row_json` (every non-blob column of Apple's row), Apple's blobs as real columns, and
-tracking: `source_state`, `first_seen_run_id`, `last_seen_run_id`, `parse_version`, `parse_error`.
+The three row tables each have `row_json` (every non-blob column of Apple's row), Apple's blobs as
+real columns, and tracking: `source_state`, `first_seen_run_id`, `last_seen_run_id`,
+`parse_version`, `parse_error`.
 
 **Why keep raw data**: the parsed fields are the crate's reading of formats Apple keeps changing.
 Once the user clears their iPhone we can't fetch the originals again, so a parsing bug would be
@@ -40,8 +45,25 @@ permanent.
 new Apple columns need no migration.
 
 **One raw row per Apple row, tapbacks included**, so sync and verify compare one list of guids.
-`message_raw` also stores the chat and handles as our ids, because Apple's row names handles by
-ROWID and that means nothing once the source is gone.
+
+### Links between raw rows
+
+Apple links rows by ROWID, which means nothing once the source is gone, so ingest resolves every
+link when it captures a row. Links between raw rows never depend on either side parsing:
+
+| Link | Saved in |
+|---|---|
+| Message to chats (there can be several) | `message_chat_raw`, by guid |
+| Message to attachments, with Apple's order | `message_attachment_raw`, by guid |
+| Message to its handles | `message_raw`, as our handle ids |
+| Chat to members and to linked chats | `chat_raw.links_json`, by address and service, and by guid |
+
+**Ingest**: recoverable messages have no normal chat link; save the chat they were deleted from.
+Membership and linked chats only grow, so a later sync adds to `links_json` and never drops entries.
+
+`message.chat_id` is the one chat the app shows the message in. If Apple links several, use the
+lowest `chat_id` that parsed, so it doesn't change between runs. The crate's chat join returns such
+a message once per chat; write it once. Showing it in every linked thread is up to the read API.
 
 ### Expected shape (ingest)
 
@@ -83,6 +105,9 @@ changes; it is separate from the schema version.
 - `handle`: one address on one service. `participant`: one person, from the crate's `HandleGroups`.
 - `chat`: Apple's chats, never merged. `conversation`: one thread in the app, from
   `ChatToHandle::dedupe`. Its message count and last-message time are refreshed each sync.
+- To page through a conversation with several chats, run one ordered query per chat and join them
+  with `UNION ALL ... ORDER BY ... LIMIT`. SQLite then merges them from the index. `chat_id IN (...)`
+  sorts every message for each page.
 - `chat_link`: chats Apple itself says are the same (`chat_lookup`). `dedupe` takes one canonical
   chat per linked set, so ingest collapses the pairs before calling it.
 - The crate's group ids change between runs, so we keep our own.
@@ -126,7 +151,7 @@ Mark rows `gone` only after a run that read the whole source.
 ### Unsent content is removed
 
 If we saved a message before it was unsent, ingest removes its text, revisions, links, search row
-and attachments, and overwrites the raw row. Apple only allows this for about two minutes, so it
+and attachments (including their raw rows and links), and overwrites the raw row. Apple only allows this for about two minutes, so it
 will be rare.
 
 `secure_delete` and FTS5's `secure-delete` are on, so the bytes leave the database file too; a test
@@ -138,7 +163,7 @@ checks this. In WAL mode the old pages also stay in the `-wal` file until a chec
   without Hermes; it must be 1–10 lowercase letters or digits, or it's left off. The same bytes are
   stored once, with the first extension seen.
 - Ingest writes to a temporary file while hashing, then renames, then inserts the row.
-- Every Apple attachment gets a row, with `copy_status`:
+- Every Apple attachment that parses gets a row, with `copy_status`:
 
 | Status | Meaning |
 |---|---|
@@ -146,7 +171,9 @@ checks this. In WAL mode the old pages also stay in the `-wal` file until a chec
 | `missing` | No path, or nothing there: in iCloud, expired, or never downloaded |
 | `unreadable` | It's there but reading failed |
 
-- Each sync retries the last two, so downloading from iCloud heals the row. Verify must not say
+- One that doesn't parse has only its raw row. `v_attachment_problem` lists it as `unparsed`, since
+  its file was never copied.
+- Each sync retries `missing` and `unreadable`, so downloading from iCloud heals the row. Verify must not say
   "safe to free up" while `v_attachment_problem` has rows (#28).
 - `message_attachment.part_index` says which bubble. Match on the file-transfer guid: the crate
   says Apple's join order isn't reliable.
@@ -162,14 +189,16 @@ with the message; triggers can't, because `extras` spans tables. It can be rebui
 | Search | Works? |
 |---|---|
 | Prefixes ("lunc"), accents ("cafe" finds "café") | Yes |
-| Emoji | Yes, if a space or punctuation precedes it ("nice🎉" is one word) |
+| Emoji at the start of a word ("🎉", "🎉🎉", "👍🏽" for "👍") | Yes, with a prefix query (`"🎉"*`). An exact query finds only a lone "🎉" |
+| Emoji right after a letter or another emoji ("nice🎉", "😂🎉" for "🎉") | No. They are one word |
 | Middle of a word ("irthd") | No. A trigram index would do it, for more space |
 | A word inside a Japanese or Chinese sentence | No |
 
 ## Versions and migrations
 
 - `PRAGMA user_version` is the schema version. Migrations are embedded SQL, forward only, each in
-  one transaction with its version bump. `0001` can change until the first release.
+  one transaction with its version bump. The version is checked again under the write lock, so the
+  app and a sync can open a new archive at the same time. `0001` can change until the first release.
 - `migrate` refuses an archive from a newer Hermes, and any non-empty database without our
   `application_id`. That includes `chat.db`, which we must never write to.
 

@@ -72,6 +72,10 @@ CREATE TABLE chat_raw (
     parse_version     INTEGER NOT NULL,
     parse_error       TEXT,          -- NULL = parsed fine
     row_json          TEXT NOT NULL CHECK (json_valid(row_json)),
+    -- Members and linked chats, from Apple's join tables, which only have ROWIDs:
+    -- {"handles": [["address", "service"], ...], "linked_chats": ["guid", ...]}.
+    -- Kept here so they survive a chat that doesn't parse.
+    links_json        TEXT NOT NULL CHECK (json_valid(links_json)),
     properties        BLOB
 ) STRICT;
 
@@ -134,8 +138,8 @@ CREATE TABLE message_raw (
     parse_version     INTEGER NOT NULL,
     parse_error       TEXT,          -- NULL = parsed fine; else no message/reaction row may exist
     -- Apple's row refers to these by ROWID, which means nothing once the source
-    -- is gone, so they are resolved when the row is captured.
-    chat_id           INTEGER REFERENCES chat (chat_id),
+    -- is gone, so they are resolved when the row is captured. Its chats are in
+    -- message_chat_raw, its attachments in message_attachment_raw.
     handle_id         INTEGER REFERENCES handle (handle_id),
     other_handle_id   INTEGER REFERENCES handle (handle_id),
     row_json          TEXT NOT NULL CHECK (json_valid(row_json)),
@@ -147,11 +151,20 @@ CREATE INDEX idx_message_raw_parse_version ON message_raw (parse_version);
 CREATE INDEX idx_message_raw_failed ON message_raw (raw_id) WHERE parse_error IS NOT NULL;
 CREATE INDEX idx_message_raw_not_present ON message_raw (source_state) WHERE source_state != 'present';
 
+-- Every chat Apple links a message to; there can be several. By guid and to the
+-- raw rows, so a link survives when either side doesn't parse.
+CREATE TABLE message_chat_raw (
+    message_guid TEXT NOT NULL REFERENCES message_raw (guid),
+    chat_guid    TEXT NOT NULL REFERENCES chat_raw (guid),
+    PRIMARY KEY (message_guid, chat_guid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_message_chat_raw_chat ON message_chat_raw (chat_guid);
+
 -- What the app shows and queries. Everything else Apple has is in message_raw.
 CREATE TABLE message (
     message_id      INTEGER PRIMARY KEY,
     guid            TEXT NOT NULL UNIQUE REFERENCES message_raw (guid),
-    chat_id         INTEGER REFERENCES chat (chat_id),     -- NULL = orphaned
+    chat_id         INTEGER REFERENCES chat (chat_id),     -- NULL = no parsed chat; see message_chat_raw
     handle_id       INTEGER REFERENCES handle (handle_id), -- as Apple has it; the sender unless is_from_me
     is_from_me      INTEGER NOT NULL CHECK (is_from_me IN (0, 1)),
     service         TEXT,
@@ -230,6 +243,16 @@ CREATE TABLE attachment_raw (
     attribution_info  BLOB
 ) STRICT;
 
+-- Every attachment Apple links a message to, like message_chat_raw. `position`
+-- is Apple's join order, which is not reliable for matching bubbles.
+CREATE TABLE message_attachment_raw (
+    message_guid    TEXT NOT NULL REFERENCES message_raw (guid),
+    attachment_guid TEXT NOT NULL REFERENCES attachment_raw (guid),
+    position        INTEGER NOT NULL,
+    PRIMARY KEY (message_guid, attachment_guid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_message_attachment_raw_attachment ON message_attachment_raw (attachment_guid);
+
 CREATE TABLE attachment (
     attachment_id       INTEGER PRIMARY KEY,
     guid                TEXT NOT NULL UNIQUE REFERENCES attachment_raw (guid),
@@ -301,12 +324,17 @@ INSERT INTO message_fts (message_fts, rank) VALUES ('secure-delete', 1);
 
 -- ------------------------------------------------------------ views
 
--- Everything we could not copy, for verify and #28.
+-- Everything we could not copy, for verify and #28. A raw row with no
+-- attachment row was never copied either, so it counts as 'unparsed'.
 CREATE VIEW v_attachment_problem AS
 SELECT attachment_id, guid, transfer_name, mime_type, copy_status, missing_detail,
        declared_bytes, last_checked_run_id
 FROM attachment
-WHERE copy_status != 'stored';
+WHERE copy_status != 'stored'
+UNION ALL
+SELECT NULL, r.guid, NULL, NULL, 'unparsed', r.parse_error, NULL, r.last_seen_run_id
+FROM attachment_raw r
+WHERE NOT EXISTS (SELECT 1 FROM attachment a WHERE a.guid = r.guid);
 
 -- Files nothing refers to. Cleaned up after a successful sync.
 CREATE VIEW v_unreferenced_blob AS

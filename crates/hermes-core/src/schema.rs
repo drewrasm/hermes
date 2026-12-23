@@ -4,7 +4,7 @@
 //! `migrations/NNNN_*.sql`; this module applies it in order and tracks the
 //! version in SQLite's `user_version`. Ingest (#9) is not here.
 
-use imessage_database::rusqlite::{self, Connection};
+use imessage_database::rusqlite::{self, Connection, TransactionBehavior};
 
 /// Ordered, forward-only migrations. Entry `i` takes the database from
 /// version `i` to `i + 1`. Never edit a released entry; add a new one.
@@ -73,12 +73,9 @@ pub fn current_version(conn: &Connection) -> Result<i64, SchemaError> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-/// Bring the database up to [`SCHEMA_VERSION`].
-///
-/// Refuses anything that is neither empty nor already a Hermes archive. Each
-/// step runs in one transaction with its version bump, so a failure leaves the
-/// database at the last good version.
-pub fn migrate(conn: &mut Connection) -> Result<(), SchemaError> {
+/// The version of a database we may migrate, or why we may not touch it.
+/// Call it inside a transaction, so every read sees the same state.
+fn check(conn: &Connection) -> Result<i64, SchemaError> {
     let found = current_version(conn)?;
     let application_id: i64 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     if application_id != APPLICATION_ID {
@@ -95,11 +92,26 @@ pub fn migrate(conn: &mut Connection) -> Result<(), SchemaError> {
         });
     }
 
+    Ok(found)
+}
+
+/// Bring the database up to [`SCHEMA_VERSION`].
+///
+/// Refuses anything that is neither empty nor already a Hermes archive. Each
+/// step runs in one transaction with its version bump, so a failure leaves the
+/// database at the last good version. Safe to run from two processes at once.
+pub fn migrate(conn: &mut Connection) -> Result<(), SchemaError> {
     for (version, sql) in (1_i64..).zip(MIGRATIONS) {
-        if version <= found {
+        // Look before taking the write lock, so we never lock a file that isn't
+        // ours and an up-to-date archive opens without waiting for a writer.
+        if check(&*conn.transaction()?)? >= version {
             continue;
         }
-        let tx = conn.transaction()?;
+        // Look again under the lock: another process may have just done this step.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if check(&tx)? >= version {
+            continue;
+        }
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", version)?;
@@ -137,9 +149,11 @@ mod tests {
                 (3, 'sam@example.com', 'iMessage', 2);
 
             INSERT INTO chat_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                  parse_version, row_json) VALUES
-                ('iMessage;-;+15550100', 'present', 1, 1, 1, '{{}}'),
-                ('SMS;-;+15550100', 'present', 1, 1, 1, '{{}}');
+                                  parse_version, row_json, links_json) VALUES
+                ('iMessage;-;+15550100', 'present', 1, 1, 1, '{{}}',
+                 '{{"handles": [["+15550100", "iMessage"]], "linked_chats": ["SMS;-;+15550100"]}}'),
+                ('SMS;-;+15550100', 'present', 1, 1, 1, '{{}}',
+                 '{{"handles": [["+15550100", "SMS"]], "linked_chats": ["iMessage;-;+15550100"]}}');
             INSERT INTO conversation (conversation_id) VALUES (1);
             INSERT INTO chat (chat_id, guid, chat_identifier, service, conversation_id) VALUES
                 (1, 'iMessage;-;+15550100', '+15550100', 'iMessage', 1),
@@ -149,11 +163,16 @@ mod tests {
             INSERT INTO chat_participant (chat_id, handle_id) VALUES (1, 1), (2, 2);
 
             INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                     parse_version, chat_id, handle_id, row_json) VALUES
-                ('MSG-1', 'present', 1, 1, 1, 1, 1, '{{"guid": "MSG-1"}}'),
-                ('MSG-2', 'present', 1, 1, 1, 2, 2, '{{"guid": "MSG-2"}}'),
-                ('MSG-3', 'gone', 1, 1, 1, 1, NULL, '{{"guid": "MSG-3"}}'),
-                ('TAP-1', 'present', 1, 1, 1, 1, 1, '{{"guid": "TAP-1"}}');
+                                     parse_version, handle_id, row_json) VALUES
+                ('MSG-1', 'present', 1, 1, 1, 1, '{{"guid": "MSG-1"}}'),
+                ('MSG-2', 'present', 1, 1, 1, 2, '{{"guid": "MSG-2"}}'),
+                ('MSG-3', 'gone', 1, 1, 1, NULL, '{{"guid": "MSG-3"}}'),
+                ('TAP-1', 'present', 1, 1, 1, 1, '{{"guid": "TAP-1"}}');
+            INSERT INTO message_chat_raw VALUES
+                ('MSG-1', 'iMessage;-;+15550100'),
+                ('MSG-2', 'SMS;-;+15550100'),
+                ('MSG-3', 'iMessage;-;+15550100'),
+                ('TAP-1', 'iMessage;-;+15550100');
             INSERT INTO message (message_id, guid, chat_id, handle_id, is_from_me, sent_at_ms,
                                  kind, text) VALUES
                 (1, 'MSG-1', 1, 1, 0, 1000, 'message', 'lunch at noon?'),
@@ -180,6 +199,7 @@ mod tests {
                 (1, 'ATT-1', 'photo.heic', 'image', 'stored', NULL, '{PHOTO}', 1),
                 (2, 'ATT-2', 'movie.mov', 'video', 'missing', 'file not on disk', NULL, 1);
             INSERT INTO message_attachment VALUES (2, 1, 0), (2, 2, NULL);
+            INSERT INTO message_attachment_raw VALUES ('MSG-2', 'ATT-1', 0), ('MSG-2', 'ATT-2', 1);
 
             INSERT INTO message_fts (rowid, body, extras) VALUES
                 (1, 'lunch at noon?', NULL),
@@ -247,6 +267,27 @@ mod tests {
         assert!(matches!(migrate(&mut conn), Err(SchemaError::NotHermes)));
     }
 
+    /// The app and a background sync can open a new archive at the same moment.
+    #[test]
+    fn concurrent_migrations_both_succeed() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hermes.db");
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let mut conn = Connection::open(&path).unwrap();
+                        configure(&conn).unwrap();
+                        start.wait();
+                        migrate(&mut conn).unwrap();
+                        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+                    });
+                }
+            });
+        }
+    }
+
     #[test]
     fn fake_data_loads_consistently() {
         let conn = seeded();
@@ -305,6 +346,44 @@ mod tests {
         );
     }
 
+    /// Neither the message nor one of its chats parsed. Everything needed to
+    /// put them back together must already be saved.
+    #[test]
+    fn links_survive_rows_that_do_not_parse() {
+        let conn = seeded();
+        conn.execute_batch(
+            r#"INSERT INTO chat_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
+                                     parse_version, parse_error, row_json, links_json)
+                   VALUES ('CHAT-BAD', 'present', 1, 1, 1, 'chat_identifier: missing', '{}',
+                           '{"handles": [["sam@example.com", "iMessage"]], "linked_chats": []}');
+               INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
+                                        parse_version, parse_error, row_json)
+                   VALUES ('MSG-BAD', 'present', 1, 1, 1, 'date: expected integer', '{}');
+               INSERT INTO message_chat_raw VALUES
+                   ('MSG-BAD', 'CHAT-BAD'), ('MSG-BAD', 'SMS;-;+15550100');
+               INSERT INTO message_attachment_raw VALUES ('MSG-BAD', 'ATT-1', 0);"#,
+        )
+        .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM message_chat_raw WHERE message_guid = 'MSG-BAD'",
+                2,
+            ),
+            (
+                "SELECT COUNT(*) FROM message_attachment_raw WHERE message_guid = 'MSG-BAD'",
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM chat_raw c, json_each(c.links_json, '$.handles') j
+                 JOIN handle h ON h.address = j.value ->> 0 AND h.service = j.value ->> 1
+                 WHERE c.guid = 'CHAT-BAD'",
+                1,
+            ),
+        ] {
+            assert_eq!(count(&conn, sql), expected, "{sql}");
+        }
+    }
+
     #[test]
     fn a_reaction_can_arrive_before_its_target() {
         let conn = seeded();
@@ -336,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unparsed_attachment_is_a_problem() {
+        let conn = seeded();
+        conn.execute(
+            "INSERT INTO attachment_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
+                                         parse_version, parse_error, row_json)
+             VALUES ('ATT-BAD', 'present', 1, 1, 1, 'total_bytes: expected integer', '{}')",
+            [],
+        )
+        .unwrap();
+        let detail: String = conn
+            .query_row(
+                "SELECT missing_detail FROM v_attachment_problem
+                 WHERE guid = 'ATT-BAD' AND copy_status = 'unparsed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail, "total_bytes: expected integer");
+    }
+
+    #[test]
     fn a_file_is_unreferenced_only_when_nothing_uses_it() {
         let conn = seeded();
         let stray = "SELECT COUNT(*) FROM v_unreferenced_blob";
@@ -354,6 +454,15 @@ mod tests {
         assert_eq!(hits(&conn, "lunc*"), [1, 3]);
         assert_eq!(hits(&conn, "extras:movie"), [2]);
         assert_eq!(hits(&conn, "\"🎉\""), [2]);
+        // Emoji are word characters, so runs and skin tones need a prefix query.
+        conn.execute(
+            "INSERT INTO message_fts (rowid, body) VALUES (11, 'congrats 🎉🎉'), (12, 'ok 👍🏽')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(hits(&conn, "\"🎉\""), [2]);
+        assert_eq!(hits(&conn, "\"🎉\"*"), [2, 11]);
+        assert_eq!(hits(&conn, "\"👍\"*"), [12]);
         conn.execute(
             "INSERT INTO message_fts (rowid, body) VALUES (10, 'café')",
             [],
@@ -422,10 +531,19 @@ mod tests {
     #[test]
     fn the_main_queries_use_indexes() {
         let conn = seeded();
-        for (index, sql) in [
+        for (expected, sql) in [
             (
                 "idx_message_chat_time",
                 "SELECT text FROM message WHERE chat_id = 1
+                 ORDER BY sent_at_ms DESC, message_id DESC LIMIT 50",
+            ),
+            // A merged conversation: one ordered query per chat, merged. With
+            // `chat_id IN (1, 2)` SQLite would sort every message instead.
+            (
+                "MERGE (UNION ALL)",
+                "SELECT message_id, sent_at_ms, text FROM message WHERE chat_id = 1
+                 UNION ALL
+                 SELECT message_id, sent_at_ms, text FROM message WHERE chat_id = 2
                  ORDER BY sent_at_ms DESC, message_id DESC LIMIT 50",
             ),
             (
@@ -466,7 +584,7 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
                 .join(" | ");
-            assert!(plan.contains(index), "{sql}: {plan}");
+            assert!(plan.contains(expected), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
     }
