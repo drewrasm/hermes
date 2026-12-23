@@ -20,7 +20,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Parse version**: our own counter, per message, for which interpretation of Apple's data produced the parsed columns. Separate from the schema version.
 - **Copy status**: whether an attachment's bytes are in the archive: `stored`, `missing` or `unreadable`. One whose row didn't parse is reported as `unparsed`.
 - **Source**: where messages are read from. Today that's `chat.db`; later possibly an iPhone backup.
-- **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7).
+- **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7). A full, unencrypted copy of the messages, so it is kept only as long as needed.
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
 - **Sync**: snapshot plus ingest of only what changed since last time. Runs in the background (#11).
 - **Verify**: proving every message and attachment in the source is in the archive (#10).
@@ -60,9 +60,10 @@ Agents: read this before working, and update it in the same PR when a term, beha
 
 - Cargo workspace with two crates:
   - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
-  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
+  - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes snapshot` and `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
 - `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows. Nothing writes to it yet.
-- No snapshot, ingest, archive or app yet. Those are #7–#11.
+- `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`). Nothing deletes finished snapshots yet; that comes with ingest (#9).
+- No ingest, archive or app yet. Those are #9–#11 and the UI epic.
 
 Planned flow:
 
@@ -73,6 +74,14 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-23: Snapshots (#7)
+
+- **One read transaction, copied in steps**: every page comes from one moment, Messages can keep writing, and we can show progress. **Rejected**: the backup API's usual loop (starts over whenever Messages writes); one big step (no progress).
+- **Stored in `~/Library/Application Support/Hermes/snapshots`**, readable only by the user and excluded from Time Machine. **Rejected**: the archive folder (may be external or synced to a cloud service); the system temp folder (macOS may clear it while we need it).
+- **Kept only until the work using them finishes** (for #9 and #11 to follow): ingest and sync delete their snapshot on success. After a failure it stays for a retry, and the next success removes it. First-time setup keeps it through verify. One made by hand with `hermes snapshot` stays until the user deletes it. **Rejected**: always keeping the latest (a second full copy of the messages, when the raw tables already keep Apple's rows).
+- **Metadata is a returned value**, not a file. **Rejected**: a JSON file beside it (can get separated); a table inside it (no longer Apple's data only).
+- **Finished means checked**: written under a temporary name, switched out of WAL mode so it is one file, passed through `quick_check`, then renamed. A source that is itself damaged fails here.
 
 ### 2026-12-23: Hermes database schema (#8)
 

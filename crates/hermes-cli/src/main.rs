@@ -1,7 +1,14 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::{IsTerminal, stderr},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand};
-use hermes_core::source::{self, AccessError, format_file_size};
+use hermes_core::{
+    snapshot::{self, Destination, SnapshotError},
+    source::{self, AccessError, format_file_size},
+};
 
 /// Hermes: a private, local archive of your iMessages.
 #[derive(Parser)]
@@ -25,6 +32,19 @@ enum Command {
         #[arg(long)]
         attachment_root: Option<String>,
     },
+    /// Copy the Messages database as it is right now.
+    ///
+    /// The copy is a full, unencrypted copy of your messages. It stays until
+    /// you delete it.
+    Snapshot {
+        /// Path to chat.db (default: ~/Library/Messages/chat.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// File to create (default: a new file in
+        /// ~/Library/Application Support/Hermes/snapshots)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -33,6 +53,62 @@ fn main() -> ExitCode {
             db,
             attachment_root,
         } => doctor(db, attachment_root),
+        Command::Snapshot { db, out } => take_snapshot(db, out),
+    }
+}
+
+fn access_failed(err: &AccessError) {
+    eprintln!("Access: {err}");
+    if *err == AccessError::Denied {
+        eprintln!(
+            "Grant Full Disk Access to the app running Hermes in \
+             System Settings > Privacy & Security > Full Disk Access."
+        );
+    }
+}
+
+fn take_snapshot(db: Option<PathBuf>, out: Option<PathBuf>) -> ExitCode {
+    let Some(source) = db.or_else(source::default_chat_db) else {
+        eprintln!("Could not find your home directory; pass --db <path>.");
+        return ExitCode::FAILURE;
+    };
+    let Some(destination) = out
+        .map(Destination::File)
+        .or_else(|| snapshot::default_folder().map(Destination::Folder))
+    else {
+        eprintln!("Could not find your home directory; pass --out <path>.");
+        return ExitCode::FAILURE;
+    };
+    println!("Messages database: {}", source.display());
+
+    let show_progress = stderr().is_terminal();
+    let result = snapshot::create(&source, &destination, |now| {
+        if show_progress {
+            let percent = now.copied_bytes * 100 / now.total_bytes.max(1);
+            eprint!("\rCopying: {percent}%");
+            if now.copied_bytes == now.total_bytes {
+                eprintln!("\nChecking the copy...");
+            }
+        }
+    });
+    match result {
+        Ok(made) => {
+            println!("Snapshot: {}", made.path.display());
+            println!("Size: {}", format_file_size(made.source_size_bytes));
+            if !made.excluded_from_backups {
+                eprintln!("Warning: could not exclude the snapshot from Time Machine.");
+            }
+            println!("This is an unencrypted copy of your messages. Delete it when you're done.");
+            ExitCode::SUCCESS
+        }
+        Err(SnapshotError::Access(err)) => {
+            access_failed(&err);
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("Could not make a snapshot: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -45,20 +121,8 @@ fn doctor(db: Option<PathBuf>, attachment_root: Option<String>) -> ExitCode {
 
     let conn = match source::connect(&path) {
         Ok(conn) => conn,
-        Err(AccessError::Missing) => {
-            eprintln!("Access: not found");
-            return ExitCode::FAILURE;
-        }
-        Err(AccessError::Denied) => {
-            eprintln!("Access: denied");
-            eprintln!(
-                "Grant Full Disk Access to the app running Hermes in \
-                 System Settings > Privacy & Security > Full Disk Access."
-            );
-            return ExitCode::FAILURE;
-        }
-        Err(AccessError::Unusable(why)) => {
-            eprintln!("Access: unusable\n{why}");
+        Err(err) => {
+            access_failed(&err);
             return ExitCode::FAILURE;
         }
     };
