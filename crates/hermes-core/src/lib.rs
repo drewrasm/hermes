@@ -3,4 +3,5 @@
 //! All logic lives here. `hermes-cli` and the app are thin callers.
 //! See `GLOSSARY.md` at the repo root for terms and decisions.
 
+pub mod schema;
 pub mod source;
