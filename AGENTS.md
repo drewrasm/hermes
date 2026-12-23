@@ -35,7 +35,8 @@ Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal
 ## Layout
 
 ```
-crates/hermes-core/   all logic (source access and diagnostics today; snapshot, ingest, store, read API next)
+crates/hermes-core/   all logic (source access, diagnostics and schema today; snapshot, ingest, read API next)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
+docs/schema.md        Hermes database design
 GLOSSARY.md           terms, current behavior, decisions
 ```

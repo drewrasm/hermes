@@ -12,7 +12,13 @@ Agents: read this before working, and update it in the same PR when a term, beha
 
 - **Hermes**: a Mac app that keeps a private, local copy of all your iMessages so you can clear old messages from your iPhone and iCloud without losing them.
 - **Archive**: Hermes' own copy of your messages: the Hermes database plus the copied attachment files, in a folder the user chooses. Nothing is uploaded.
-- **Hermes database**: our SQLite database inside the archive. Its schema is ours, not Apple's (#8).
+- **Hermes database**: our SQLite database inside the archive. Its schema is ours, not Apple's (#8). Design: `docs/schema.md`.
+- **Surrogate id**: the integer `*_id` primary key on our tables. Archive-local, never Apple's ROWID, never exported; identity is the guid.
+- **Source state**: whether a row is still in the source: `present`, `recoverable` (in Apple's 30-day recently-deleted collection) or `gone`. Rows are never deleted from the archive because they left the source; unsent content is the exception.
+- **Raw row**: Apple's original row (JSON plus undecoded blobs) in a `*_raw` table, kept so a newer parser can re-read it. Links between raw rows are saved by guid too, so they survive a row that doesn't parse.
+- **Reaction**: a tapback event, added or removed, in our `reaction` table.
+- **Parse version**: our own counter, per message, for which interpretation of Apple's data produced the parsed columns. Separate from the schema version.
+- **Copy status**: whether an attachment's bytes are in the archive: `stored`, `missing` or `unreadable`. One whose row didn't parse is reported as `unparsed`.
 - **Source**: where messages are read from. Today that's `chat.db`; later possibly an iPhone backup.
 - **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7).
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
@@ -31,8 +37,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **ROWID**: SQLite's row number in `chat.db`. Not stable across devices; don't use it as an identity.
 - **Handle**: one address (phone number or email) on one service. One person can have many handles.
 - **Chat**: one row in Apple's `chat` table. A single conversation can be split across several chats (different services, duplicates).
-- **Conversation**: what the user sees as one thread: chats merged after deduplication.
-- **Participant group**: handles that belong to the same person (same address, same `person_centric_id`, or same Contacts card).
+- **Conversation**: what the user sees as one thread: chats merged after deduplication. In the Hermes database it is a derived table with our own stable id.
+- **Participant group**: handles that belong to the same person (same address, same `person_centric_id`, or same Contacts card). Stored as `participant`.
 - **Representative chat**: the one chat picked to name a merged conversation.
 - **Orphaned message**: a message not linked to any chat. Kept, not dropped.
 - **Recoverable message**: a "recently deleted" message still in Apple's 30-day recovery collection.
@@ -55,6 +61,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - Cargo workspace with two crates:
   - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
   - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
+- `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows. Nothing writes to it yet.
 - No snapshot, ingest, archive or app yet. Those are #7–#11.
 
 Planned flow:
@@ -66,6 +73,21 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-23: Hermes database schema (#8)
+
+Reviewed table by table. Full design in `docs/schema.md`; DDL in `crates/hermes-core/migrations/0001_initial.sql`.
+
+- **SQLite, unencrypted in v1**: one file, no server, built-in search, already included through the crate. **Rejected**: DuckDB (built for analytics); Postgres (needs a server); encryption for now (losing the key loses the messages; #33).
+- **Apple's rows kept apart from our model**: `message`, `chat` and `attachment` hold what the app shows and queries. `*_raw` tables hold Apple's whole row as JSON plus its blobs, with sync tracking. **Why**: a newer parser can re-read old messages after `chat.db` is gone, and Apple's shape stays out of the app. **Rejected**: parsed fields only (a parser bug becomes permanent); one wide table; a typed column per Apple field (misses fields we don't know we need).
+- **Links are saved raw as well**: every message-to-chat and message-to-attachment link, plus chat members and linked chats. **Why**: Apple links by ROWID, and a message can be in several chats. **Rejected**: links only between parsed rows (one row that doesn't parse loses its links for good).
+- **Expected shape**: ingest checks Apple's columns before writing. Unknown columns are kept and reported, missing optional ones reported, missing required ones stop the run. A row that doesn't parse is kept and marked. Uses `serde_json`, from #9.
+- **Keys**: guid is the identity, with archive-local integer ids beside it for search and small foreign keys. Replies and reactions have no foreign key to their target, which may be missing. **Rejected**: guid as the only key (FTS5 needs integers).
+- **Reactions get their own table**, one row per add or remove. **Rejected**: tapbacks as message rows (every query has to filter them); current state only (we haven't checked how Apple orders events).
+- **Nothing is removed because it left the source, except unsent content**, which is removed everywhere, including raw data and search. **Why**: matches Messages and respects the sender. **Rejected**: keeping text the sender took back.
+- **People and conversations have our own stable ids**, merged by the crate's `HandleGroups` and `ChatToHandle::dedupe` over our rows, with `merged_into` from day one. **Rejected**: the crate's group ids (they change); merging from the snapshot (it forgets deleted chats); manual splitting in v1. Contacts matching and names are #32.
+- **Attachments**: stored once by SHA-256 as `blobs/<2 hex>/<hash>.<ext>`; every attachment has a row even when the file is missing. Unreferenced files are deleted after a successful sync. **Rejected**: no extension (Finder can't preview); readable folders (names clash, folders move on merges).
+- **Search**: one FTS5 table with emoji enabled (searched by prefix). **Rejected for now**: a trigram index for matches inside words (more space; can be added later).
 
 ### 2026-12-16: GPL-3.0-or-later, public repo (closes #5)
 
@@ -104,7 +126,7 @@ Newest first. Each one says what we chose, why, and what we rejected.
 
 ### Open
 
-- **How much raw data to keep** (#8): proposal is to keep raw body/payload blobs so a newer parser can re-read old messages after `chat.db` is gone.
+- **Schema facts to check on a real `chat.db`** (#8): listed at the end of `docs/schema.md`.
 - **Incremental sync approach** (#11).
 - **App shell**: the earlier prototype used Tauri; not formally decided yet.
 - Display decisions: #12–#17.
