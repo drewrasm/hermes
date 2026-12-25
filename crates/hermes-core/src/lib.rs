@@ -4,4 +4,5 @@
 //! See `GLOSSARY.md` at the repo root for terms and decisions.
 
 pub mod schema;
+pub mod snapshot;
 pub mod source;

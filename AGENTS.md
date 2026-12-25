@@ -18,6 +18,7 @@ Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust
 - Key stored data on Apple `guid`s, never on ROWIDs or `imessage-database`'s computed group IDs.
 - Keep `imessage-database` pinned to an exact version. Upgrading is its own PR.
 - When you make or change a decision, or a term's meaning changes, update `GLOSSARY.md` in the same PR.
+- CodeRabbit doesn't review this repo automatically. When a PR is ready for review, and again after later pushes that change code, comment `@coderabbitai review`. Our plan allows about one review an hour, so batch your pushes first.
 - New open questions go on the board as issues (label `decision` or `backlog`), not as TODO comments.
 
 ## Commands
@@ -28,6 +29,7 @@ cargo test
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo run -p hermes-cli -- doctor     # can we read chat.db?
+cargo run -p hermes-cli -- snapshot   # copy chat.db (real messages: delete it after)
 ```
 
 Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.
@@ -35,7 +37,7 @@ Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal
 ## Layout
 
 ```
-crates/hermes-core/   all logic (source access, diagnostics and schema today; snapshot, ingest, read API next)
+crates/hermes-core/   all logic (source access, diagnostics, schema and snapshot today; ingest, read API next)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
 docs/schema.md        Hermes database design
 GLOSSARY.md           terms, current behavior, decisions

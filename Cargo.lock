@@ -361,6 +361,8 @@ name = "hermes-core"
 version = "0.1.0"
 dependencies = [
  "imessage-database",
+ "rusqlite",
+ "rustix",
  "tempfile",
 ]
 

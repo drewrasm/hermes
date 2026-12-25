@@ -43,6 +43,18 @@ pub enum AccessError {
     Unusable(String),
 }
 
+impl std::fmt::Display for AccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "not found"),
+            Self::Denied => write!(f, "denied"),
+            Self::Unusable(why) => write!(f, "unusable\n{why}"),
+        }
+    }
+}
+
+impl std::error::Error for AccessError {}
+
 /// Open the source read-only and confirm it is a Messages database.
 ///
 /// Hands back the open connection so callers don't have to open (and probe)
