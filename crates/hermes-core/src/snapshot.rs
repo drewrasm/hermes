@@ -53,6 +53,9 @@ pub enum Destination {
     /// cleared of copies that a killed run left behind. The file is named after the time.
     Folder(PathBuf),
     /// Exactly this file. It must not exist yet, and its folder must.
+    ///
+    /// Pick a folder other users can't change: one who can rename things in it
+    /// could swap our unfinished copy for their own file at the right instant.
     File(PathBuf),
 }
 
@@ -174,6 +177,7 @@ pub fn create(
     // From here on, a symlink on the way can't be pointed somewhere else.
     let folder = &folder.canonicalize().map_err(in_folder)?;
     refuse_messages_folder(folder)?;
+    refuse_staging_folder(folder)?;
     let path = folder.join(name);
     refuse_existing(&path)?;
 
@@ -274,6 +278,23 @@ fn publish(from: &Path, to: &Path) -> Result<(), SnapshotError> {
     })
 }
 
+/// Keep finished snapshots out of folders that cleanup may remove.
+fn refuse_staging_folder(folder: &Path) -> Result<(), SnapshotError> {
+    let reserved = folder.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+    });
+    if reserved {
+        let err = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("folders named {STAGING_PREFIX}* are for unfinished copies"),
+        );
+        return Err(SnapshotError::Io(folder.to_path_buf(), err));
+    }
+    Ok(())
+}
+
 fn refuse_messages_folder(folder: &Path) -> Result<(), SnapshotError> {
     let Some(db) = source::default_chat_db() else {
         return Ok(());
@@ -296,9 +317,14 @@ fn is_inside(folder: &Path, other: &Path) -> io::Result<bool> {
 fn resolve(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     for existing in path.ancestors() {
-        let Ok(real) = existing.canonicalize() else {
-            continue;
-        };
+        match fs::symlink_metadata(existing) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+        // It's there, so this only fails if we can't follow it, such as a
+        // symlink to nothing.
+        let real = existing.canonicalize()?;
         let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
         if rest.components().any(|part| part.as_os_str() == "..") {
             break; // We can't tell where that leads.
@@ -383,9 +409,16 @@ impl Staging {
         let path = folder.join("chat.db");
         let start = || {
             let lock = fs::File::open(&folder)?;
-            // Some network drives can't lock. Only our own folder is ever
-            // cleaned up, and that one is on this Mac.
-            let _ = lock.try_lock();
+            match lock.try_lock() {
+                Ok(()) => {}
+                // Cleanup got here first and is removing the folder.
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                // Some network drives can't lock. Only our own folder is ever
+                // cleaned up, and there cleanup would need the same lock.
+                Err(fs::TryLockError::Error(_)) => {}
+            }
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -690,6 +723,22 @@ mod tests {
         assert!(is_inside(&link.join("Library/Messages/a"), &protected).unwrap());
         assert!(!is_inside(&dir.path().join("Library/Other"), &protected).unwrap());
         assert!(is_inside(&dir.path().join("new/../Library/Messages"), &protected).is_err());
+
+        // A link to nothing could lead to the very folder we'd create.
+        let target = dir.path().join("target");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        assert!(is_inside(&target.join("snapshots"), &dangling).is_err());
+    }
+
+    #[test]
+    fn refuses_to_finish_in_a_folder_cleanup_may_remove() {
+        let dir = TempDir::new().unwrap();
+        let (source, _db) = fake_source(&dir);
+        let folder = dir.path().join(".hermes-partial-keep");
+        fs::create_dir(&folder).unwrap();
+        assert!(create(&source, &Destination::File(folder.join("out.db")), |_| {}).is_err());
+        assert!(names(&folder).is_empty());
     }
 
     #[test]
