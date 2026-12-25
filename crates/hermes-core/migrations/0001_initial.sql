@@ -9,7 +9,8 @@
 -- Conventions
 --   * Apple guids are the identity of messages, reactions, chats and
 --     attachments. Integer `*_id` keys are archive-local: never Apple's ROWIDs,
---     never exported.
+--     never exported. Chat and attachment guids differ between devices, so they
+--     identify a row only within one source (#37).
 --   * Times are Unix epoch milliseconds (UTC). NULL means "not set".
 --   * Booleans are INTEGER 0/1.
 --   * A row is not deleted because it vanished from a source; its `source_state`
@@ -91,7 +92,8 @@ CREATE TABLE chat_raw (
     properties        BLOB
 ) STRICT;
 
--- Which sources have a chat, like message_source.
+-- Which sources have a chat, like message_source. The same chat has another guid
+-- on another device, so expect one source per row until #37.
 CREATE TABLE chat_source (
     chat_guid         TEXT NOT NULL REFERENCES chat_raw (guid),
     source_id         INTEGER NOT NULL REFERENCES source (source_id),
@@ -275,7 +277,7 @@ CREATE TABLE attachment_raw (
 ) STRICT;
 
 -- Which sources have an attachment's row, like message_source. Whether we have
--- its file is attachment.copy_status.
+-- its file is attachment.copy_status. Guids differ between devices here too.
 CREATE TABLE attachment_source (
     attachment_guid   TEXT NOT NULL REFERENCES attachment_raw (guid),
     source_id         INTEGER NOT NULL REFERENCES source (source_id),
@@ -375,8 +377,7 @@ SELECT attachment_id, guid, transfer_name, mime_type, copy_status, missing_detai
 FROM attachment
 WHERE copy_status != 'stored'
 UNION ALL
-SELECT NULL, r.guid, NULL, NULL, 'unparsed', r.parse_error, NULL,
-       (SELECT MAX(s.last_seen_run_id) FROM attachment_source s WHERE s.attachment_guid = r.guid)
+SELECT NULL, r.guid, NULL, NULL, 'unparsed', r.parse_error, NULL, r.captured_run_id
 FROM attachment_raw r
 WHERE NOT EXISTS (SELECT 1 FROM attachment a WHERE a.guid = r.guid);
 

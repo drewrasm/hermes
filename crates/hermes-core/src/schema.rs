@@ -328,7 +328,16 @@ mod tests {
             "INSERT INTO ingest_run (source_as_of_ms, kind, status, started_at_ms,
                                      imessage_database_version, source_columns)
              VALUES (1, 'sync', 'running', 1, '5.0.1', '{}')",
-            // Two answers from one source about one message.
+            // Sources that don't exist.
+            "INSERT INTO ingest_run (source_id, source_as_of_ms, kind, status, started_at_ms,
+                                     imessage_database_version, source_columns)
+             VALUES (99, 1, 'sync', 'running', 1, '5.0.1', '{}')",
+            "UPDATE message_source SET source_id = 99",
+            "UPDATE chat_source SET source_id = 99",
+            "UPDATE attachment_source SET source_id = 99",
+            // Two answers from one source about one row.
+            "INSERT INTO chat_source VALUES ('SMS;-;+15550100', 1, 'gone', 1, 1)",
+            "INSERT INTO attachment_source VALUES ('ATT-1', 1, 'gone', 1, 1)",
             "INSERT INTO message_source VALUES ('MSG-1', 1, 'gone', NULL, 1, 1)",
             // An unsent bubble can't keep its text.
             "UPDATE message_part SET kind = 'unsent' WHERE message_id = 1",
@@ -470,14 +479,15 @@ mod tests {
             [],
         )
         .unwrap();
-        let detail: String = conn
+        let (detail, run): (String, i64) = conn
             .query_row(
-                "SELECT missing_detail FROM v_attachment_problem
+                "SELECT missing_detail, last_checked_run_id FROM v_attachment_problem
                  WHERE guid = 'ATT-BAD' AND copy_status = 'unparsed'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        assert_eq!(run, 1);
         assert_eq!(detail, "total_bytes: expected integer");
     }
 

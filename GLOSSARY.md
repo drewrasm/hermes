@@ -33,7 +33,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Attachments folder**: `~/Library/Messages/Attachments`, where the files `chat.db` points to live. Some referenced files are missing (expired, offloaded to iCloud, or never downloaded).
 - **Full Disk Access (FDA)**: the macOS permission needed to read `chat.db` and the Contacts database. Without it, opening the file fails with "permission denied". Granted per app in System Settings > Privacy & Security > Full Disk Access.
 - **iCloud-only**: messages or attachments that exist in iCloud but not on this Mac. Hermes cannot read them; the user has to download them first (Messages > conversation Info > download attachments) (#28).
-- **guid**: Apple's globally unique ID for a message, chat or attachment. Stable across syncs. Expected to match across devices, but not yet checked between a Mac and an iPhone. Hermes keys its own data on these.
+- **guid**: Apple's ID for a message, chat or attachment. Message guids nearly always match between a Mac and an iPhone. Chat and attachment guids don't, so they identify a row only within one source (#37). Stable across syncs. Hermes keys its own data on these.
 - **ROWID**: SQLite's row number in `chat.db`. Not stable across devices; don't use it as an identity.
 - **Handle**: one address (phone number or email) on one service. One person can have many handles.
 - **Chat**: one row in Apple's `chat` table. A single conversation can be split across several chats (different services, duplicates).
@@ -80,6 +80,7 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **Chose**: a `source` table, and `source_state` per source for messages, chats and attachments. Every run names its source and when that snapshot or backup was made. Rules for ingest: `docs/schema.md` > Sources.
 - **Why**: a Mac may have only part of the history, so an iPhone backup will be a second source. With one state per message, reading the Mac would mark iPhone-only messages `gone`.
 - **One raw copy per message**: unsent wins, then the latest edit, then the newest snapshot or backup. **Rejected**: a copy per source (nearly doubles the raw data for messages both devices have).
+- **Still open**: message guids nearly always match between a Mac and an iPhone, but chat and attachment guids don't, so the same chat or attachment from two devices is two rows for now. Linking them is #37, needed before iPhone import (#38).
 
 ### 2026-12-23: Snapshots (#7)
 
@@ -131,7 +132,7 @@ Reviewed table by table. Full design in `docs/schema.md`; DDL in `crates/hermes-
 
 ### 2026-12-16: Identity is Apple's guid
 
-- **Chose**: key messages, chats and attachments on Apple `guid`s.
+- **Chose**: key messages, chats and attachments on Apple `guid`s. Chat and attachment guids turned out to differ between devices, so across sources this only matches messages (#37).
 - **Why**: `imessage-database`'s deduplicated conversation IDs "can change when the data or supplied relationships change" (upstream docs), and ROWIDs aren't stable across devices.
 
 ### 2026-12-16: Pin `imessage-database` to an exact version
