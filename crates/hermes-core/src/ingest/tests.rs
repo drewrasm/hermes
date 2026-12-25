@@ -1,0 +1,813 @@
+//! Tests against databases shaped like Apple's, with made-up rows only.
+
+use std::io::Cursor;
+
+use imessage_database::plist::{Dictionary, Value};
+
+use super::*;
+
+// Message bodies in Apple's `typedstream` format, made with `NSArchiver` from
+// invented text.
+/// A photo in one bubble, then "menu: https://example.com/menu" in another.
+const PHOTO_AND_LINK: &str = "\
+    040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
+    6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
+    757461626c65537472696e67018484084e53537472696e67019584012b21efbfbc6d656e753a2068747470733a2f\
+    2f6578616d706c652e636f6d2f6d656e7586840269490101928484840c4e5344696374696f6e6172790095840169\
+    0292849898225f5f6b494d46696c655472616e73666572475549444174747269627574654e616d65869284989809\
+    4154542d50484f544f86928498981d5f5f6b494d4d657373616765506172744174747269627574654e616d658692\
+    848484084e534e756d626572008484074e5356616c7565009584012a848401719f00868699020692849a9b019284\
+    98981d5f5f6b494d4d657373616765506172744174747269627574654e616d658692849f9ea19f01868699031892\
+    849a9b0292849898165f5f6b494d4c696e6b4174747269627574654e616d658692848484054e5355524c00958401\
+    6300928498981868747470733a2f2f6578616d706c652e636f6d2f6d656e758686928498981d5f5f6b494d4d6573\
+    73616765506172744174747269627574654e616d658692a48686";
+/// What is left of [`PHOTO_AND_LINK`] when the photo is unsent.
+const TEXT_ONLY: &str = "\
+    040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
+    6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
+    757461626c65537472696e67018484084e53537472696e67019584012b066d656e753a2086840269490106928484\
+    840c4e5344696374696f6e617279009584016901928498981d5f5f6b494d4d657373616765506172744174747269\
+    627574654e616d658692848484084e534e756d626572008484074e5356616c7565009584012a848401719f018686\
+    86";
+const FIRST: &str = "\
+    040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
+    6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
+    757461626c65537472696e67018484084e53537472696e67019584012b0e6c756e6368206174206e6e6f6e3f8684\
+    026949010e928484840c4e5344696374696f6e617279009584016901928498981d5f5f6b494d4d65737361676550\
+    6172744174747269627574654e616d658692848484084e534e756d626572008484074e5356616c7565009584012a\
+    848401719f00868686";
+const SECOND: &str = "\
+    040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
+    6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
+    757461626c65537472696e67018484084e53537472696e67019584012b0e6c756e6368206174206e6f6f6e3f8684\
+    026949010e928484840c4e5344696374696f6e617279009584016901928498981d5f5f6b494d4d65737361676550\
+    6172744174747269627574654e616d658692848484084e534e756d626572008484074e5356616c7565009584012a\
+    848401719f00868686";
+
+/// Apple's guids are 36 characters, and the crate counts on it.
+fn guid(name: &str) -> String {
+    format!("00000000-0000-0000-0000-{name:0>12}")
+}
+
+fn bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+/// What Apple keeps about edits: `parts` bubbles, the texts one of them has had,
+/// and the bubbles that were unsent.
+fn edit_summary(parts: usize, edited: &[(i64, &str)], unsent: &[i64]) -> Vec<u8> {
+    let mut otr = Dictionary::new();
+    for part in 0..parts {
+        otr.insert(part.to_string(), Value::Dictionary(Dictionary::new()));
+    }
+    let mut root = Dictionary::new();
+    root.insert("otr".into(), Value::Dictionary(otr));
+    if !edited.is_empty() {
+        let events = edited.iter().map(|(date, body)| {
+            let mut event = Dictionary::new();
+            event.insert("d".into(), Value::Real(*date as f64));
+            event.insert("t".into(), Value::Data(bytes(body)));
+            Value::Dictionary(event)
+        });
+        let mut ec = Dictionary::new();
+        ec.insert("0".into(), Value::Array(events.collect()));
+        root.insert("ec".into(), Value::Dictionary(ec));
+    }
+    if !unsent.is_empty() {
+        let unsent = unsent.iter().map(|part| (*part).into()).collect();
+        root.insert("rp".into(), Value::Array(unsent));
+    }
+    let mut out = Cursor::new(Vec::new());
+    Value::Dictionary(root).to_writer_binary(&mut out).unwrap();
+    out.into_inner()
+}
+
+/// Nanoseconds since 2001, like Apple's dates. `n` is in seconds.
+fn date(n: i64) -> i64 {
+    (700_000_000 + n) * 1_000_000_000
+}
+
+/// The same moment as we store it.
+fn ms(n: i64) -> i64 {
+    (978_307_200 + 700_000_000 + n) * 1000
+}
+
+/// A fake `chat.db` and an archive to read it into.
+struct World {
+    dir: tempfile::TempDir,
+    apple: Connection,
+    archive: Archive,
+}
+
+impl World {
+    /// Two threads with one person, over iMessage and SMS, and a group.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let apple = Connection::open(dir.path().join("apple.db")).unwrap();
+        apple
+            .execute_batch(
+                "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, country TEXT,
+                                      service TEXT, person_centric_id TEXT);
+                 CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, style INTEGER,
+                                    chat_identifier TEXT, service_name TEXT, display_name TEXT,
+                                    is_filtered INTEGER, properties BLOB);
+                 CREATE TABLE message (
+                     ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, text TEXT, attributedBody BLOB,
+                     message_summary_info BLOB, payload_data BLOB, service TEXT,
+                     handle_id INTEGER DEFAULT 0, other_handle INTEGER DEFAULT 0, subject TEXT,
+                     date INTEGER, date_read INTEGER DEFAULT 0, date_delivered INTEGER DEFAULT 0,
+                     date_edited INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0,
+                     is_read INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
+                     group_title TEXT, group_action_type INTEGER DEFAULT 0,
+                     associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
+                     associated_message_emoji TEXT, balloon_bundle_id TEXT,
+                     thread_originator_guid TEXT, thread_originator_part TEXT,
+                     from_the_future INTEGER);
+                 CREATE TABLE attachment (
+                     ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, uti TEXT, mime_type TEXT,
+                     transfer_name TEXT, total_bytes INTEGER DEFAULT 0,
+                     is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0,
+                     user_info BLOB, sticker_user_info BLOB, attribution_info BLOB);
+                 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+                 CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+                 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                 CREATE TABLE chat_recoverable_message_join (chat_id INTEGER, message_id INTEGER);
+                 CREATE TABLE chat_lookup (identifier TEXT, domain TEXT, chat INTEGER);
+
+                 INSERT INTO handle (ROWID, id, service) VALUES
+                     (1, '+15550100', 'iMessage'), (2, '+15550100', 'SMS'),
+                     (3, 'sam@example.com', 'iMessage');
+                 INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, display_name)
+                     VALUES (1, 'iMessage;-;+15550100', 45, '+15550100', 'iMessage', ''),
+                            (2, 'SMS;-;+15550100', 45, '+15550100', 'SMS', ''),
+                            (3, 'iMessage;+;chat1', 43, 'chat1', 'iMessage', 'Lunch club');
+                 INSERT INTO chat_handle_join VALUES (1, 1), (2, 2), (3, 1), (3, 3);",
+            )
+            .unwrap();
+        let folder = dir.path().join("archive");
+        fs::create_dir(&folder).unwrap();
+        let archive = Archive::open(&folder).unwrap();
+        Self {
+            dir,
+            apple,
+            archive,
+        }
+    }
+
+    fn apple(&self, sql: &str) {
+        self.apple.execute_batch(sql).unwrap();
+    }
+
+    /// Add a message with plain text to a chat, from handle 1.
+    fn message(&self, name: &str, chat: i64, at: i64, text: &str) {
+        self.apple
+            .execute(
+                "INSERT INTO message (guid, text, service, handle_id, date)
+                 VALUES (?1, ?2, 'iMessage', 1, ?3)",
+                params![guid(name), text, date(at)],
+            )
+            .unwrap();
+        self.apple
+            .execute(
+                "INSERT INTO chat_message_join VALUES (?1, last_insert_rowid())",
+                [chat],
+            )
+            .unwrap();
+    }
+
+    fn body(&self, name: &str, body: &str) {
+        self.apple
+            .execute(
+                "UPDATE message SET attributedBody = ?2 WHERE guid = ?1",
+                params![guid(name), bytes(body)],
+            )
+            .unwrap();
+    }
+
+    /// A message with a photo and a link, in two bubbles.
+    fn photo_message(&self) {
+        self.message("photo", 1, 50, "");
+        self.body("photo", PHOTO_AND_LINK);
+        self.apple(
+            "INSERT INTO attachment (ROWID, guid, filename, mime_type, transfer_name)
+                 VALUES (1, 'ATT-PHOTO', '~/Library/Messages/Attachments/x/p.heic', 'image/heic',
+                         'salad.heic');
+             INSERT INTO message_attachment_join SELECT max(ROWID), 1 FROM message;",
+        );
+    }
+
+    fn try_read(&mut self, mac: &str, as_of: i64) -> Result<Report, IngestError> {
+        let path = self.dir.path().join("apple.db");
+        save(&mut self.archive, &path, mac, as_of, &mut |_| {})
+    }
+
+    fn read(&mut self, as_of: i64) -> Report {
+        let report = self.try_read("name:a", as_of).unwrap();
+        let broken: i64 = self.get("SELECT COUNT(*) FROM pragma_foreign_key_check");
+        assert_eq!(broken, 0);
+        report
+    }
+
+    fn get<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+        self.archive
+            .db
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    fn all(&self, sql: &str) -> Vec<String> {
+        self.archive
+            .db
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        self.get(&format!(
+            "SELECT text FROM message WHERE guid = '{}'",
+            guid(name)
+        ))
+    }
+
+    fn state(&self, name: &str) -> String {
+        self.get(&format!(
+            "SELECT group_concat(source_state, ' ') FROM
+                 (SELECT * FROM message_source WHERE message_guid = '{}' ORDER BY source_id)",
+            guid(name)
+        ))
+    }
+
+    fn archive_contains(&self, text: &str) -> bool {
+        fs::read(self.archive.folder().join(crate::archive::DATABASE_NAME))
+            .unwrap()
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    }
+}
+
+#[test]
+fn saves_messages_chats_and_people() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "lunch at noon?");
+    world.message("2", 2, 20, "sent as a text");
+    world.message("3", 3, 30, "hello club");
+    world.photo_message();
+    let report = world.read(1000);
+
+    assert_eq!((report.messages_seen, report.messages_new), (4, 4));
+    assert_eq!(report.messages_changed, 0);
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.first_message_ms, Some(ms(10)));
+    assert_eq!(report.last_message_ms, Some(ms(50)));
+
+    // One person with two handles, and one conversation from two chats.
+    assert_eq!(report.conversations, 2);
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM participant"), 2);
+    assert_eq!(
+        world.all(
+            "SELECT concat_ws('|', display_name, is_group, message_count)
+             FROM conversation ORDER BY conversation_id"
+        ),
+        ["0|3", "Lunch club|1|1"]
+    );
+
+    // The photo and the text are separate bubbles.
+    assert_eq!(
+        world.all(
+            "SELECT concat_ws('|', part_index, p.kind, p.text) FROM message_part p
+             JOIN message m USING (message_id) WHERE m.text LIKE 'menu%' ORDER BY part_index"
+        ),
+        ["0|attachment", "1|text|menu: https://example.com/menu"]
+    );
+    assert_eq!(
+        world.all("SELECT url || ' ' || host FROM message_link"),
+        ["https://example.com/menu example.com"]
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT part_index FROM message_attachment"),
+        0
+    );
+    assert_eq!(report.attachments_missing, 1);
+    assert_eq!(
+        world.all("SELECT copy_status || ': ' || missing_detail FROM attachment"),
+        ["missing: not copied yet"]
+    );
+
+    // Search finds text and attachment names.
+    for (query, expected) in [("lunch", ms(10)), ("salad", ms(50))] {
+        let found: i64 = world.get(&format!(
+            "SELECT sent_at_ms FROM message_fts f JOIN message m ON m.message_id = f.rowid
+             WHERE message_fts MATCH '{query}'"
+        ));
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn new_columns_are_kept_and_reported() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "hi");
+    world.apple("UPDATE message SET from_the_future = 42");
+    let report = world.read(1000);
+    assert_eq!(report.shape.unknown_columns, ["message.from_the_future"]);
+    assert!(
+        report
+            .shape
+            .missing_columns
+            .contains(&"message.share_status".to_owned())
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT row_json ->> 'from_the_future' FROM message_raw"),
+        42
+    );
+}
+
+#[test]
+fn reading_the_same_thing_twice_changes_nothing() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "one");
+    world.message("2", 2, 20, "two");
+    world.photo_message();
+    world.read(1000);
+    let everything = "SELECT group_concat(x) FROM (
+        SELECT concat_ws('|', message_id, guid, chat_id, text) AS x FROM message
+        UNION ALL SELECT concat_ws('|', handle_id, participant_id) FROM handle
+        UNION ALL SELECT concat_ws('|', chat_id, conversation_id) FROM chat
+        UNION ALL SELECT concat_ws('|', conversation_id, merged_into, message_count)
+                  FROM conversation
+        UNION ALL SELECT concat_ws('|', message_id, attachment_id, part_index)
+                  FROM message_attachment
+        UNION ALL SELECT concat_ws('|', rowid, body, extras) FROM message_fts)";
+    let before: String = world.get(everything);
+    for as_of in [1000, 2000] {
+        let report = world.read(as_of);
+        assert_eq!((report.messages_new, report.messages_changed), (0, 0));
+        assert_eq!(world.get::<String>(everything), before);
+    }
+}
+
+#[test]
+fn reactions_are_not_messages() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "lunch at noon?");
+    world.message("2", 1, 20, "Loved a message");
+    world.message("3", 1, 30, "Reacted with an emoji");
+    world.message("4", 1, 40, "Removed a heart");
+    for (name, kind, emoji) in [
+        ("2", 2000, None),
+        ("3", 2006, Some("🎉")),
+        ("4", 3000, None),
+    ] {
+        world
+            .apple
+            .execute(
+                "UPDATE message SET associated_message_type = ?2, associated_message_emoji = ?3,
+                                    associated_message_guid = ?4 WHERE guid = ?1",
+                params![guid(name), kind, emoji, format!("p:0/{}", guid("1"))],
+            )
+            .unwrap();
+    }
+    world.read(1000);
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM message"), 1);
+    assert_eq!(
+        world.all(
+            "SELECT concat_ws('|', r.kind, r.emoji, r.is_removal, r.handle_id, r.chat_id)
+             FROM reaction r JOIN message m ON m.guid = r.target_guid ORDER BY reacted_at_ms"
+        ),
+        ["loved|0|1|1", "emoji|🎉|0|1|1", "loved|1|1|1"]
+    );
+}
+
+#[test]
+fn an_edit_keeps_the_earlier_text() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "");
+    world.body("1", FIRST);
+    world.read(1000);
+    assert_eq!(world.text("1").as_deref(), Some("lunch at nnon?"));
+    let id: i64 = world.get("SELECT message_id FROM message");
+
+    world.body("1", SECOND);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET date_edited = ?1, message_summary_info = ?2",
+            params![
+                date(60),
+                edit_summary(1, &[(700_000_010, FIRST), (700_000_060, SECOND)], &[])
+            ],
+        )
+        .unwrap();
+    let report = world.read(2000);
+    assert_eq!((report.messages_new, report.messages_changed), (0, 1));
+    assert_eq!(world.text("1").as_deref(), Some("lunch at noon?"));
+    assert_eq!(world.get::<i64>("SELECT message_id FROM message"), id);
+    assert_eq!(
+        world.all("SELECT concat_ws('|', seq, edited_at_ms, text) FROM message_revision"),
+        [format!("0|{}|lunch at nnon?", ms(10))]
+    );
+    // Only the new text is found.
+    for (word, found) in [("nnon", 0), ("noon", 1)] {
+        let sql = format!("SELECT COUNT(*) FROM message_fts WHERE message_fts MATCH '{word}'");
+        assert_eq!(world.get::<i64>(&sql), found, "{word}");
+    }
+}
+
+#[test]
+fn an_unreadable_edit_history_is_reported() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "still here");
+    world.apple("UPDATE message SET date_edited = 1, message_summary_info = x'00';");
+    let report = world.read(1000);
+    assert_eq!(
+        report.problems["message.message_summary_info: edit history not understood"],
+        1
+    );
+    assert_eq!(world.text("1").as_deref(), Some("still here"));
+}
+
+#[test]
+fn unsent_content_is_removed() {
+    let mut world = World::new();
+    world.photo_message();
+    world.read(1000);
+    assert!(world.archive_contains("salad.heic") && world.archive_contains("menu: "));
+
+    world
+        .apple
+        .execute(
+            "UPDATE message SET attributedBody = NULL, text = NULL, date_edited = ?1,
+                                message_summary_info = ?2",
+            params![date(60), edit_summary(2, &[], &[0, 1])],
+        )
+        .unwrap();
+    // Apple's attachment row may outlive the message's content.
+    for as_of in [2000, 3000] {
+        world.read(as_of);
+        assert_eq!(world.text("photo"), None);
+        assert_eq!(world.get::<i64>("SELECT is_unsent FROM message"), 1);
+        for table in [
+            "attachment",
+            "attachment_raw",
+            "attachment_source",
+            "message_attachment",
+            "message_attachment_raw",
+            "message_link",
+            "message_fts",
+        ] {
+            let left: i64 = world.get(&format!("SELECT COUNT(*) FROM {table}"));
+            assert_eq!(left, 0, "{table}");
+        }
+        assert!(!world.archive_contains("salad.heic"));
+        assert!(!world.archive_contains("menu: "));
+    }
+}
+
+#[test]
+fn unsending_one_bubble_keeps_the_rest() {
+    let mut world = World::new();
+    world.photo_message();
+    world.read(1000);
+    world.body("photo", TEXT_ONLY);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET date_edited = ?1, message_summary_info = ?2",
+            params![date(60), edit_summary(2, &[], &[0])],
+        )
+        .unwrap();
+    for as_of in [2000, 3000] {
+        world.read(as_of);
+        assert_eq!(world.text("photo").as_deref(), Some("menu: "));
+        assert_eq!(world.get::<i64>("SELECT is_unsent FROM message"), 0);
+        assert_eq!(
+            world.all("SELECT kind FROM message_part ORDER BY part_index"),
+            ["unsent", "text"]
+        );
+        assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM attachment_raw"), 0);
+    }
+}
+
+#[test]
+fn deleted_messages_stay_in_the_archive() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "keep me");
+    world.message("2", 1, 20, "me too");
+    world.read(1000);
+
+    world.apple(
+        "DELETE FROM chat_message_join WHERE message_id = 1;
+         INSERT INTO chat_recoverable_message_join VALUES (1, 1);",
+    );
+    let report = world.read(2000);
+    assert_eq!(world.state("1"), "recoverable");
+    assert_eq!(report.messages_changed, 0);
+
+    world.apple(
+        "DELETE FROM message WHERE ROWID = 1;
+                 DELETE FROM chat_recoverable_message_join;",
+    );
+    let report = world.read(3000);
+    assert_eq!(
+        (world.state("1"), world.state("2")),
+        ("gone".into(), "present".into())
+    );
+    assert_eq!(world.text("1").as_deref(), Some("keep me"));
+    assert_eq!(report.first_message_ms, Some(ms(20)));
+}
+
+/// A message that was already deleted the first time we looked.
+#[test]
+fn a_recoverable_message_keeps_its_chat() {
+    let mut world = World::new();
+    world.message("1", 3, 10, "deleted");
+    world.apple(
+        "DELETE FROM chat_message_join; INSERT INTO chat_recoverable_message_join VALUES (3, 1);",
+    );
+    world.read(1000);
+    assert_eq!(world.state("1"), "recoverable");
+    assert_eq!(
+        world.get::<String>("SELECT c.guid FROM chat c JOIN message m USING (chat_id)"),
+        "iMessage;+;chat1"
+    );
+}
+
+#[test]
+fn one_mac_says_nothing_about_another() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "on both");
+    world.message("2", 1, 20, "on the first");
+    world.read(1000);
+    world.apple("DELETE FROM message WHERE ROWID = 2;");
+    world.message("3", 1, 30, "on the second");
+    world.try_read("name:b", 2000).unwrap();
+    assert_eq!(world.state("1"), "present present");
+    assert_eq!(world.state("2"), "present");
+    assert_eq!(world.state("3"), "present");
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM source"), 2);
+}
+
+#[test]
+fn an_older_snapshot_adds_but_never_overrides() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "newer text");
+    let newest = world.read(2000);
+    assert!(!newest.outdated);
+
+    world.apple("UPDATE message SET text = 'older text'; UPDATE chat SET display_name = 'Old';");
+    world.message("2", 1, 20, "deleted before the newer one");
+    let report = world.read(1000);
+    assert!(report.outdated);
+    assert_eq!(world.text("1").as_deref(), Some("newer text"));
+    assert_eq!(
+        (world.state("1"), world.state("2")),
+        ("present".into(), "gone".into())
+    );
+    assert!(world.text("2").is_some());
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM chat WHERE display_name = 'Old'"),
+        0
+    );
+}
+
+#[test]
+fn a_row_that_does_not_parse_is_kept_and_can_heal() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "fine");
+    world.message("2", 1, 20, "broken");
+    world.apple("UPDATE message SET date_read = 'yesterday' WHERE ROWID = 2;");
+    for as_of in [1000, 2000] {
+        let report = world.read(as_of);
+        assert_eq!(
+            report.problems,
+            BTreeMap::from([("message.date_read: expected integer, found text".into(), 1)])
+        );
+        assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM message"), 1);
+        assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM message_raw"), 2);
+        assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM message_chat_raw"), 2);
+    }
+    world.apple("UPDATE message SET date_read = 0 WHERE ROWID = 2;");
+    assert!(world.read(3000).problems.is_empty());
+    assert_eq!(world.text("2").as_deref(), Some("broken"));
+
+    // The other way round, the copy we could read stays.
+    world.apple("UPDATE message SET date_read = 'yesterday', text = 'x' WHERE ROWID = 2;");
+    assert_eq!(world.read(4000).problems.len(), 1);
+    assert_eq!(world.text("2").as_deref(), Some("broken"));
+}
+
+#[test]
+fn a_missing_column_we_need_stops_before_writing() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "hi");
+    world.apple("ALTER TABLE message RENAME COLUMN is_from_me TO sender_is_me;");
+    match world.try_read("name:a", 1000) {
+        Err(IngestError::MissingColumns(names)) => assert_eq!(names, ["message.is_from_me"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM ingest_run"), 0);
+}
+
+#[test]
+fn a_failed_run_saves_nothing() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "first");
+    world.read(1000);
+    world.message("2", 1, 20, "second");
+    // Only read once chats and attachments have been saved.
+    world.apple("INSERT INTO chat_message_join VALUES (1, 'not a number');");
+    assert!(world.try_read("name:a", 2000).is_err());
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM message_raw"), 1);
+    assert_eq!(
+        world.all("SELECT status FROM ingest_run ORDER BY run_id"),
+        ["complete", "failed"]
+    );
+
+    // It didn't count as the newest, either.
+    world.apple("DELETE FROM chat_message_join WHERE message_id = 'not a number';");
+    let report = world.read(1500);
+    assert!(!report.outdated);
+    assert_eq!(report.messages_new, 1);
+}
+
+#[test]
+fn an_interrupted_run_is_marked_failed() {
+    let mut world = World::new();
+    world.read(1000);
+    world
+        .archive
+        .db
+        .execute("UPDATE ingest_run SET status = 'running'", [])
+        .unwrap();
+    world.read(2000);
+    assert_eq!(
+        world.all("SELECT concat_ws(' ', status, error) FROM ingest_run ORDER BY run_id"),
+        ["failed interrupted", "complete"]
+    );
+}
+
+#[test]
+fn chats_can_merge_later() {
+    let mut world = World::new();
+    world.apple(
+        "INSERT INTO chat (ROWID, guid, chat_identifier, service_name)
+                     VALUES (4, 'iMessage;-;sam@example.com', 'sam@example.com', 'iMessage');
+                 INSERT INTO chat_handle_join VALUES (4, 3);",
+    );
+    world.message("1", 1, 10, "from the phone number");
+    world.message("2", 4, 20, "from the email address");
+    assert_eq!(world.read(1000).conversations, 2);
+    let first: i64 =
+        world.get("SELECT conversation_id FROM chat WHERE guid = 'iMessage;-;+15550100'");
+
+    // Apple works out that they are one person.
+    world.apple("UPDATE handle SET person_centric_id = 'SAM';");
+    assert_eq!(world.read(2000).conversations, 1);
+    assert_eq!(
+        world.all("SELECT DISTINCT conversation_id || '' FROM chat WHERE guid NOT LIKE '%chat1'"),
+        [first.to_string()]
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT merged_into FROM conversation WHERE merged_into IS NOT NULL"),
+        first
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM participant WHERE merged_into = 1"),
+        1
+    );
+}
+
+#[test]
+fn old_attachments_without_a_guid_get_one() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "two files");
+    world.apple(
+        "INSERT INTO attachment (ROWID, transfer_name) VALUES (7, 'a.pdf'), (8, 'b.pdf'),
+                                                                     (9, 'nowhere.pdf');
+                 INSERT INTO message_attachment_join VALUES (1, 7), (1, 8);",
+    );
+    let report = world.read(1000);
+    assert_eq!(
+        world.all("SELECT guid || ' ' || transfer_name FROM attachment ORDER BY guid"),
+        [
+            format!("hermes:{}:0 a.pdf", guid("1")),
+            format!("hermes:{}:1 b.pdf", guid("1"))
+        ]
+    );
+    // Reported, not dropped silently.
+    assert_eq!(report.problems["attachment.guid: missing"], 1);
+}
+
+#[test]
+fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "hi");
+    let db = world.dir.path().join("apple.db");
+    let folder = world.dir.path().canonicalize().unwrap().join("snapshots");
+    let snapshots = || {
+        fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+
+    world.apple("INSERT INTO chat_message_join VALUES (1, 'not a number');");
+    for _ in 0..2 {
+        let result = run_live(&mut world.archive, &db, "name:a", &folder, &mut |_| {});
+        let Err(IngestError::AfterSnapshot(kept, _)) = result else {
+            panic!("{result:?}");
+        };
+        // The one from the time before is gone.
+        assert_eq!(snapshots(), [kept]);
+    }
+
+    world.apple("DELETE FROM chat_message_join WHERE message_id = 'not a number';");
+    let mut stages = Vec::new();
+    let report = run_live(&mut world.archive, &db, "name:a", &folder, &mut |now| {
+        if stages.last() != Some(&now.stage) {
+            stages.push(now.stage);
+        }
+    })
+    .unwrap();
+    assert_eq!(report.messages_new, 1);
+    assert_eq!(report.leftover_snapshot, None);
+    assert!(snapshots().is_empty());
+    assert_eq!(
+        stages,
+        [
+            Stage::Snapshot,
+            Stage::Attachments,
+            Stage::Messages,
+            Stage::Conversations
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_the_user_made_is_kept() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "hi");
+    let path = world.dir.path().join("chat-20250304T050607.089Z.db");
+    fs::copy(world.dir.path().join("apple.db"), &path).unwrap();
+    let mac = Mac::Named("old laptop".into());
+    run(
+        &mut world.archive,
+        &Input::Snapshot(path.clone()),
+        &mac,
+        |_| {},
+    )
+    .unwrap();
+    assert!(path.exists());
+    assert_eq!(
+        world.all("SELECT source_key FROM source"),
+        ["name:old laptop"]
+    );
+    // The time in its name, not when it was copied.
+    assert_eq!(
+        world.get::<i64>("SELECT source_as_of_ms FROM ingest_run"),
+        1_741_064_767_089
+    );
+}
+
+#[test]
+fn the_recorded_library_version_is_the_pinned_one() {
+    let manifest = include_str!("../../../../Cargo.toml");
+    assert!(manifest.contains(&format!(
+        "imessage-database = \"={IMESSAGE_DATABASE_VERSION}\""
+    )));
+}
+
+/// Not a check, a measurement:
+/// `cargo test --release -- --ignored --nocapture large_import`
+#[test]
+#[ignore = "slow; run it to time a large import"]
+fn large_import() {
+    let mut world = World::new();
+    world
+        .apple
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+             INSERT INTO message (ROWID, guid, attributedBody, service, handle_id, date)
+             SELECT i, printf('00000000-0000-0000-0000-%012d', i), ?1, 'iMessage', 1,
+                    (700000000 + i) * 1000000000 FROM n",
+            [bytes(PHOTO_AND_LINK)],
+        )
+        .unwrap();
+    world.apple("INSERT INTO chat_message_join SELECT 1 + ROWID % 3, ROWID FROM message;");
+    for (what, as_of) in [("first import", 1000), ("nothing new", 2000)] {
+        let start = std::time::Instant::now();
+        let report = world.read(as_of);
+        println!(
+            "{what}: {} messages in {:.1?}",
+            report.messages_seen,
+            start.elapsed()
+        );
+    }
+}

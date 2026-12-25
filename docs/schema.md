@@ -5,8 +5,9 @@ Design for [#8](https://github.com/drewrasm/hermes/issues/8), agreed table by ta
 `crates/hermes-core/src/schema.rs` with made-up rows only. [`GLOSSARY.md`](../GLOSSARY.md) has the
 short version of each decision.
 
-Ingest (#9), verify (#10) and sync (#11) aren't built yet. Rules marked **ingest** below are for
-them to follow; the schema alone doesn't enforce them.
+Ingest (#9) saves everything except attachment files, which come next. Verify (#10) and sync (#11)
+aren't built yet. Rules marked **ingest** below are kept by code; the schema alone doesn't enforce
+them.
 
 ## Two layers
 
@@ -81,10 +82,10 @@ anything, compare the source's columns with a list kept in code:
 The columns seen are saved in `ingest_run.source_columns`, which tells an empty field from one that
 didn't exist. `Capabilities` already probes what the crate needs; use it for that part.
 
-Each row is then read into a typed struct with `serde_json` (added with #9). Unknown fields go to an
-`extra` map. If a known field has the wrong type, the raw row is still saved with `parse_error` set,
-and the run continues. A blob in a column we don't expect can't go in JSON as is; ingest must report
-it, not drop it silently.
+Each row is then saved whole and every value checked against the type the list gives its column. If one
+is wrong, the raw row is still saved with `parse_error` set, and the run continues. We check because
+the crate quietly uses a default for most fields it can't read. A blob in a column we don't expect is
+kept in the JSON as `{"$blob": "<hex>"}`. The list and the check are in `ingest/shape.rs`.
 
 ### Re-parsing
 
@@ -114,9 +115,10 @@ state per message, a full read of the Mac would mark those `gone`.
 
 1. A run only changes presence for its own source, and marks rows `gone` only after reading all of it.
 2. An older snapshot or backup never overrides what a newer one from the same source said. It can
-   still add messages we don't have.
-3. We keep one raw copy per guid, not one per source. Unsent wins, then the latest edit, then the newest
-   `source_as_of_ms`. The parsed rows come from that copy.
+   still add messages we don't have. Those are saved as `gone`, since the newer one didn't have them.
+3. We keep one raw copy per guid, not one per source. One that parses beats one that doesn't, then
+   unsent wins, then the latest edit, then the newest `source_as_of_ms`. The parsed rows come from that
+   copy.
 4. An attachment that is `stored` never goes back to `missing` or `unreadable`. Counting one as stored
    because another device has the file needs #37 first.
 

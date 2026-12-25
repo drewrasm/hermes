@@ -61,9 +61,11 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - Cargo workspace with two crates:
   - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
   - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes snapshot` and `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
-- `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows. Nothing writes to it yet.
-- `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`). Nothing deletes finished snapshots yet; that comes with ingest (#9).
-- No ingest, archive or app yet. Those are #9–#11 and the UI epic.
+- `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows.
+- `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
+- `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
+- `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachment rows to the archive, regroups conversations and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it. Attachment **files** aren't copied yet, so every attachment is `missing` for now.
+- No verify, sync, read API or app yet. Those are #10, #11 and the UI epic.
 
 Planned flow:
 
@@ -74,6 +76,15 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-25: Ingest (#9)
+
+- **All messages in one transaction, then attachment files in small batches** (files are the next PR). **Why**: an interrupted run leaves the archive as it was, but doesn't have to copy finished files again. **Rejected**: saving messages in batches (a half-read source can't say what is gone).
+- **Each row is saved raw, checked by us, then parsed by the crate**. **Why**: the crate quietly uses a default for most fields it can't read, so we compare types with our own column list and report what differs. **Rejected**: trusting the crate's result; parsing Apple's rows ourselves.
+- **This Mac is known by its hardware ID**; messages from another Mac need a name (`--source-name`). **Why**: moving or renaming the archive, user or computer doesn't start a second source. A `--snapshot` without a name is taken to be from this Mac.
+- **`--archive` is always required**. **Later**: once there is an app with settings, ask the first time and remember the answer. **Rejected**: a default folder (the user should choose where a full copy of their messages goes).
+- **Ingest makes its own snapshot and deletes it on success**. After a failure it stays, and the next success removes it. One passed with `--snapshot` is never deleted.
+- **The summary has counts and column names only**, so it is safe to share. It says what was copied from this Mac and never "safe to free up": the iPhone may have messages this Mac doesn't.
 
 ### 2026-12-25: Presence is tracked per source (#9)
 
