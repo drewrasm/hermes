@@ -139,21 +139,23 @@ mod tests {
         let conn = fresh();
         conn.execute_batch(&format!(
             r#"
-            INSERT INTO ingest_run (run_id, kind, status, started_at_ms,
+            INSERT INTO source (source_id, kind, source_key) VALUES (1, 'mac', 'MAC-A');
+            INSERT INTO ingest_run (run_id, source_id, source_as_of_ms, kind, status, started_at_ms,
                                     imessage_database_version, source_columns)
-                VALUES (1, 'ingest', 'complete', 1000, '5.0.1', '{{"message": ["guid", "date"]}}');
+                VALUES (1, 1, 900, 'ingest', 'complete', 1000, '5.0.1',
+                        '{{"message": ["guid", "date"]}}');
             INSERT INTO participant (participant_id, created_run_id) VALUES (1, 1), (2, 1);
             INSERT INTO handle (handle_id, address, service, participant_id) VALUES
                 (1, '+15550100', 'iMessage', 1),
                 (2, '+15550100', 'SMS', 1),
                 (3, 'sam@example.com', 'iMessage', 2);
 
-            INSERT INTO chat_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                  parse_version, row_json, links_json) VALUES
-                ('iMessage;-;+15550100', 'present', 1, 1, 1, '{{}}',
+            INSERT INTO chat_raw (guid, captured_run_id, parse_version, row_json, links_json) VALUES
+                ('iMessage;-;+15550100', 1, 1, '{{}}',
                  '{{"handles": [["+15550100", "iMessage"]], "linked_chats": ["SMS;-;+15550100"]}}'),
-                ('SMS;-;+15550100', 'present', 1, 1, 1, '{{}}',
+                ('SMS;-;+15550100', 1, 1, '{{}}',
                  '{{"handles": [["+15550100", "SMS"]], "linked_chats": ["iMessage;-;+15550100"]}}');
+            INSERT INTO chat_source SELECT guid, 1, 'present', 1, 1 FROM chat_raw;
             INSERT INTO conversation (conversation_id) VALUES (1);
             INSERT INTO chat (chat_id, guid, chat_identifier, service, conversation_id) VALUES
                 (1, 'iMessage;-;+15550100', '+15550100', 'iMessage', 1),
@@ -162,12 +164,13 @@ mod tests {
             INSERT INTO chat_link VALUES (1, 2);
             INSERT INTO chat_participant (chat_id, handle_id) VALUES (1, 1), (2, 2);
 
-            INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                     parse_version, handle_id, row_json) VALUES
-                ('MSG-1', 'present', 1, 1, 1, 1, '{{"guid": "MSG-1"}}'),
-                ('MSG-2', 'present', 1, 1, 1, 2, '{{"guid": "MSG-2"}}'),
-                ('MSG-3', 'gone', 1, 1, 1, NULL, '{{"guid": "MSG-3"}}'),
-                ('TAP-1', 'present', 1, 1, 1, 1, '{{"guid": "TAP-1"}}');
+            INSERT INTO message_raw (guid, captured_run_id, parse_version, handle_id, row_json) VALUES
+                ('MSG-1', 1, 1, 1, '{{"guid": "MSG-1"}}'),
+                ('MSG-2', 1, 1, 2, '{{"guid": "MSG-2"}}'),
+                ('MSG-3', 1, 1, NULL, '{{"guid": "MSG-3"}}'),
+                ('TAP-1', 1, 1, 1, '{{"guid": "TAP-1"}}');
+            INSERT INTO message_source
+                SELECT guid, 1, iif(guid = 'MSG-3', 'gone', 'present'), NULL, 1, 1 FROM message_raw;
             INSERT INTO message_chat_raw VALUES
                 ('MSG-1', 'iMessage;-;+15550100'),
                 ('MSG-2', 'SMS;-;+15550100'),
@@ -190,10 +193,10 @@ mod tests {
                 VALUES ('TAP-1', 1, 'MSG-OLD', 1, 0, 'loved', 0, 4000);
 
             INSERT INTO file_blob VALUES ('{PHOTO}', 'heic', 12, 1000);
-            INSERT INTO attachment_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                        parse_version, row_json) VALUES
-                ('ATT-1', 'present', 1, 1, 1, '{{}}'),
-                ('ATT-2', 'present', 1, 1, 1, '{{}}');
+            INSERT INTO attachment_raw (guid, captured_run_id, parse_version, row_json) VALUES
+                ('ATT-1', 1, 1, '{{}}'),
+                ('ATT-2', 1, 1, '{{}}');
+            INSERT INTO attachment_source SELECT guid, 1, 'present', 1, 1 FROM attachment_raw;
             INSERT INTO attachment (attachment_id, guid, transfer_name, media_kind, copy_status,
                                     missing_detail, blob_sha256, last_checked_run_id) VALUES
                 (1, 'ATT-1', 'photo.heic', 'image', 'stored', NULL, '{PHOTO}', 1),
@@ -320,6 +323,22 @@ mod tests {
             // Not a hash, and an extension that could escape the folder.
             "INSERT INTO file_blob VALUES ('XYZ', NULL, 1, 1)",
             "UPDATE file_blob SET extension = '../x'",
+            // The same device twice, and a run that names no source.
+            "INSERT INTO source (kind, source_key) VALUES ('mac', 'MAC-A')",
+            "INSERT INTO ingest_run (source_as_of_ms, kind, status, started_at_ms,
+                                     imessage_database_version, source_columns)
+             VALUES (1, 'sync', 'running', 1, '5.0.1', '{}')",
+            // Sources that don't exist.
+            "INSERT INTO ingest_run (source_id, source_as_of_ms, kind, status, started_at_ms,
+                                     imessage_database_version, source_columns)
+             VALUES (99, 1, 'sync', 'running', 1, '5.0.1', '{}')",
+            "UPDATE message_source SET source_id = 99",
+            "UPDATE chat_source SET source_id = 99",
+            "UPDATE attachment_source SET source_id = 99",
+            // Two answers from one source about one row.
+            "INSERT INTO chat_source VALUES ('SMS;-;+15550100', 1, 'gone', 1, 1)",
+            "INSERT INTO attachment_source VALUES ('ATT-1', 1, 'gone', 1, 1)",
+            "INSERT INTO message_source VALUES ('MSG-1', 1, 'gone', NULL, 1, 1)",
             // An unsent bubble can't keep its text.
             "UPDATE message_part SET kind = 'unsent' WHERE message_id = 1",
         ] {
@@ -327,13 +346,53 @@ mod tests {
         }
     }
 
+    /// Reading all of one source must say nothing about the others.
+    #[test]
+    fn a_message_can_be_gone_from_one_source_and_present_in_another() {
+        let conn = seeded();
+        conn.execute_batch(
+            "INSERT INTO source (source_id, kind, source_key)
+                 VALUES (2, 'iphone_backup', 'PHONE-A'), (3, 'iphone_backup', 'PHONE-B');
+             INSERT INTO ingest_run (run_id, source_id, source_as_of_ms, kind, status,
+                                     started_at_ms, imessage_database_version, source_columns)
+                 VALUES (2, 2, 2000, 'ingest', 'complete', 2100, '5.0.1', '{}'),
+                        (3, 1, 3000, 'sync', 'complete', 3100, '5.0.1', '{}');
+             -- Only the phone has this one.
+             INSERT INTO message_raw (guid, captured_run_id, parse_version, row_json)
+                 VALUES ('MSG-PHONE', 2, 1, '{}');
+             INSERT INTO message_source VALUES
+                 ('MSG-1', 2, 'present', NULL, 2, 2), ('MSG-3', 2, 'present', NULL, 2, 2),
+                 ('MSG-PHONE', 2, 'present', NULL, 2, 2);
+             -- A full sync of the Mac that finds only MSG-2.
+             UPDATE message_source SET last_seen_run_id = 3
+                 WHERE source_id = 1 AND message_guid = 'MSG-2';
+             UPDATE message_source SET source_state = 'gone'
+                 WHERE source_id = 1 AND last_seen_run_id < 3;",
+        )
+        .unwrap();
+        let in_source = |state: &str, source: i64| -> Vec<String> {
+            conn.prepare(
+                "SELECT message_guid FROM message_source
+                 WHERE source_state = ?1 AND source_id = ?2 ORDER BY message_guid",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![state, source], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
+        assert_eq!(in_source("gone", 1), ["MSG-1", "MSG-3", "TAP-1"]);
+        assert_eq!(in_source("present", 1), ["MSG-2"]);
+        assert_eq!(in_source("present", 2), ["MSG-1", "MSG-3", "MSG-PHONE"]);
+        assert!(in_source("gone", 2).is_empty());
+    }
+
     #[test]
     fn an_unparseable_row_is_kept_and_findable() {
         let conn = seeded();
         conn.execute(
-            r#"INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                        parse_version, parse_error, row_json)
-               VALUES ('MSG-BAD', 'present', 1, 1, 1, 'date: expected integer', '{"date": "?"}')"#,
+            r#"INSERT INTO message_raw (guid, captured_run_id, parse_version, parse_error, row_json)
+               VALUES ('MSG-BAD', 1, 1, 'date: expected integer', '{"date": "?"}')"#,
             [],
         )
         .unwrap();
@@ -352,13 +411,11 @@ mod tests {
     fn links_survive_rows_that_do_not_parse() {
         let conn = seeded();
         conn.execute_batch(
-            r#"INSERT INTO chat_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                     parse_version, parse_error, row_json, links_json)
-                   VALUES ('CHAT-BAD', 'present', 1, 1, 1, 'chat_identifier: missing', '{}',
+            r#"INSERT INTO chat_raw (guid, captured_run_id, parse_version, parse_error, row_json, links_json)
+                   VALUES ('CHAT-BAD', 1, 1, 'chat_identifier: missing', '{}',
                            '{"handles": [["sam@example.com", "iMessage"]], "linked_chats": []}');
-               INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                        parse_version, parse_error, row_json)
-                   VALUES ('MSG-BAD', 'present', 1, 1, 1, 'date: expected integer', '{}');
+               INSERT INTO message_raw (guid, captured_run_id, parse_version, parse_error, row_json)
+                   VALUES ('MSG-BAD', 1, 1, 'date: expected integer', '{}');
                INSERT INTO message_chat_raw VALUES
                    ('MSG-BAD', 'CHAT-BAD'), ('MSG-BAD', 'SMS;-;+15550100');
                INSERT INTO message_attachment_raw VALUES ('MSG-BAD', 'ATT-1', 0);"#,
@@ -390,9 +447,8 @@ mod tests {
         let joined = "SELECT COUNT(*) FROM reaction r JOIN message m ON m.guid = r.target_guid";
         assert_eq!(count(&conn, joined), 0);
         conn.execute_batch(
-            "INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                      parse_version, row_json)
-                 VALUES ('MSG-OLD', 'present', 1, 1, 1, '{}');
+            "INSERT INTO message_raw (guid, captured_run_id, parse_version, row_json)
+                 VALUES ('MSG-OLD', 1, 1, '{}');
              INSERT INTO message (guid, is_from_me, sent_at_ms, kind)
                  VALUES ('MSG-OLD', 1, 1, 'message');",
         )
@@ -418,20 +474,20 @@ mod tests {
     fn an_unparsed_attachment_is_a_problem() {
         let conn = seeded();
         conn.execute(
-            "INSERT INTO attachment_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                         parse_version, parse_error, row_json)
-             VALUES ('ATT-BAD', 'present', 1, 1, 1, 'total_bytes: expected integer', '{}')",
+            "INSERT INTO attachment_raw (guid, captured_run_id, parse_version, parse_error, row_json)
+             VALUES ('ATT-BAD', 1, 1, 'total_bytes: expected integer', '{}')",
             [],
         )
         .unwrap();
-        let detail: String = conn
+        let (detail, run): (String, i64) = conn
             .query_row(
-                "SELECT missing_detail FROM v_attachment_problem
+                "SELECT missing_detail, last_checked_run_id FROM v_attachment_problem
                  WHERE guid = 'ATT-BAD' AND copy_status = 'unparsed'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        assert_eq!(run, 1);
         assert_eq!(detail, "total_bytes: expected integer");
     }
 
@@ -498,12 +554,12 @@ mod tests {
         configure(&conn).unwrap();
         migrate(&mut conn).unwrap();
         conn.execute_batch(&format!(
-            r#"INSERT INTO ingest_run (run_id, kind, status, started_at_ms,
-                                      imessage_database_version, source_columns)
-                   VALUES (1, 'sync', 'complete', 1, '5.0.1', '{{}}');
-               INSERT INTO message_raw (guid, source_state, first_seen_run_id, last_seen_run_id,
-                                        parse_version, row_json, attributed_body)
-                   VALUES ('M', 'present', 1, 1, 1, '{{"text": "{secret}"}}',
+            r#"INSERT INTO source (source_id, kind, source_key) VALUES (1, 'mac', 'MAC-A');
+               INSERT INTO ingest_run (run_id, source_id, source_as_of_ms, kind, status,
+                                       started_at_ms, imessage_database_version, source_columns)
+                   VALUES (1, 1, 1, 'sync', 'complete', 1, '5.0.1', '{{}}');
+               INSERT INTO message_raw (guid, captured_run_id, parse_version, row_json, attributed_body)
+                   VALUES ('M', 1, 1, '{{"text": "{secret}"}}',
                            CAST('{secret}' AS BLOB));
                INSERT INTO message (message_id, guid, is_from_me, sent_at_ms, kind, text)
                    VALUES (1, 'M', 0, 1, 'message', '{secret}');
@@ -570,6 +626,11 @@ mod tests {
             (
                 "idx_message_link_host",
                 "SELECT url FROM message_link WHERE host = 'example.com'",
+            ),
+            (
+                "idx_message_source_not_present",
+                "SELECT message_guid FROM message_source
+                 WHERE source_id = 1 AND source_state != 'present'",
             ),
             (
                 "idx_message_raw_failed",
