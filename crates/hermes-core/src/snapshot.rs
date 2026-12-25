@@ -13,6 +13,7 @@ use std::{
     fmt, fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -170,7 +171,8 @@ pub fn create(
     };
     let in_folder = |err| SnapshotError::Io(folder.to_path_buf(), err);
     // Before creating anything, and again on the folder we really ended up with.
-    refuse_messages_folder(folder)?;
+    // The name counts too: a file called Messages would be in Messages' way.
+    refuse_messages_folder(&folder.join(&name))?;
     if let Destination::Folder(folder) = destination {
         prepare_folder(folder).map_err(in_folder)?;
     }
@@ -347,21 +349,28 @@ fn prepare_folder(folder: &Path) -> io::Result<()> {
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
 
     for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Finished snapshots are files, so whatever their name they stay.
-        let ours = name.starts_with(STAGING_PREFIX) && entry.file_type()?.is_dir();
-        let old = || {
-            let modified = entry.metadata().and_then(|meta| meta.modified());
-            modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_AFTER))
-        };
-        if ours && old() {
-            // A run holds the lock for as long as it lives, even if suspended.
-            let staging = fs::File::open(entry.path())?;
-            if staging.try_lock().is_ok() {
-                fs::remove_dir_all(entry.path())?;
-            }
+        match remove_if_dead(&entry?) {
+            // Another run is cleaning up too, and got to it first.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            done => done?,
+        }
+    }
+    Ok(())
+}
+
+/// Remove a staging folder whose run is gone. Leaves everything else alone.
+fn remove_if_dead(entry: &fs::DirEntry) -> io::Result<()> {
+    let name = entry.file_name();
+    // Finished snapshots are files, so whatever their name they stay.
+    if !name.to_string_lossy().starts_with(STAGING_PREFIX) || !entry.file_type()?.is_dir() {
+        return Ok(());
+    }
+    let modified = entry.metadata()?.modified()?;
+    if modified.elapsed().is_ok_and(|age| age > STALE_AFTER) {
+        // A run holds the lock for as long as it lives, even if suspended.
+        let staging = fs::File::open(entry.path())?;
+        if staging.try_lock().is_ok() {
+            fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(())
@@ -404,7 +413,13 @@ struct Staging {
 
 impl Staging {
     fn create(parent: &Path, stamp: &str) -> io::Result<Self> {
-        let folder = parent.join(format!("{STAGING_PREFIX}{stamp}-{}", std::process::id()));
+        // Two copies can start in the same process and the same millisecond.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let folder = parent.join(format!(
+            "{STAGING_PREFIX}{stamp}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::DirBuilder::new().mode(0o700).create(&folder)?;
         let path = folder.join("chat.db");
         let start = || {
@@ -672,6 +687,27 @@ mod tests {
                 ".hermes-partial-suspended",
                 made.path.file_name().unwrap().to_str().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn copies_started_at_the_same_moment_do_not_clash() {
+        let dir = TempDir::new().unwrap();
+        let first = Staging::create(dir.path(), "now").unwrap();
+        let second = Staging::create(dir.path(), "now").unwrap();
+        assert_ne!(first.path, second.path);
+    }
+
+    #[test]
+    fn a_leftover_another_run_removed_is_not_found() {
+        let dir = TempDir::new().unwrap();
+        let folder = dir.path().join(".hermes-partial-dead");
+        fs::create_dir(&folder).unwrap();
+        let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(
+            remove_if_dead(&entry).unwrap_err().kind(),
+            io::ErrorKind::NotFound
         );
     }
 
