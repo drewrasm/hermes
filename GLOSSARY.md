@@ -81,7 +81,7 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **Stored in `~/Library/Application Support/Hermes/snapshots`**, readable only by the user and excluded from Time Machine. **Rejected**: the archive folder (may be external or synced to a cloud service); the system temp folder (macOS may clear it while we need it).
 - **Kept only until the work using them finishes** (for #9 and #11 to follow): ingest and sync delete their snapshot on success. After a failure it stays for a retry, and the next success removes it. First-time setup keeps it through verify. One made by hand with `hermes snapshot` stays until the user deletes it. **Rejected**: always keeping the latest (a second full copy of the messages, when the raw tables already keep Apple's rows).
 - **Metadata is a returned value**, not a file. **Rejected**: a JSON file beside it (can get separated); a table inside it (no longer Apple's data only).
-- **Finished means checked**: written under a temporary name, switched out of WAL mode so it is one file, passed through `quick_check`, then renamed. A source that is itself damaged fails here.
+- **Finished means checked**: made in a private, locked folder next to its destination, switched out of WAL mode so it is one file, passed through `quick_check`, then renamed without ever replacing a file. The lock tells a live run from a killed one, whose leftovers the next run in the default folder removes. A source that is itself damaged fails here.
 
 ### 2026-12-23: Hermes database schema (#8)
 

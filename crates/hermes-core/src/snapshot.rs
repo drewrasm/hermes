@@ -10,15 +10,14 @@
 
 use std::{
     env::home_dir,
-    ffi::OsString,
     fmt, fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use imessage_database::rusqlite::{
-    self, Connection,
+    self, Connection, OpenFlags,
     backup::{Backup, StepResult},
 };
 
@@ -27,8 +26,11 @@ use crate::source::{self, AccessError, format_file_size};
 /// Pages copied between progress reports: 1 MB at SQLite's usual page size.
 const PAGES_PER_STEP: i32 = 256;
 
-/// Unfinished copies older than this were left by a run that was killed.
-const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Start of the name of the folder a copy is made in.
+const STAGING_PREFIX: &str = ".hermes-partial-";
+
+/// Leave newer staging folders alone: their run may not have locked them yet.
+const STALE_AFTER: Duration = Duration::from_secs(60);
 
 /// A finished snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone)]
 pub enum Destination {
     /// A folder that belongs to Hermes. Created if needed, made private, and
-    /// cleared of old unfinished copies. The file is named after the time.
+    /// cleared of copies that a killed run left behind. The file is named after the time.
     Folder(PathBuf),
     /// Exactly this file. It must not exist yet, and its folder must.
     File(PathBuf),
@@ -75,6 +77,8 @@ pub enum SnapshotError {
     },
     /// The copy failed SQLite's own check. Holds the first problem found.
     Damaged(String),
+    /// Something replaced our unfinished copy while we were making it.
+    Replaced(PathBuf),
     Sqlite(rusqlite::Error),
     Io(PathBuf, io::Error),
 }
@@ -102,6 +106,11 @@ impl fmt::Display for SnapshotError {
                 format_file_size(*available)
             ),
             Self::Damaged(why) => write!(f, "the copy is damaged: {why}"),
+            Self::Replaced(path) => write!(
+                f,
+                "{} was replaced by something else during the copy",
+                path.display()
+            ),
             Self::Sqlite(err) => write!(f, "database error: {err}"),
             Self::Io(path, err) => write!(f, "{}: {err}", path.display()),
         }
@@ -142,22 +151,34 @@ pub fn create(
     let bytes = |pages: u32| u64::from(pages) * u64::from(page_size);
     let source_size_bytes = bytes(page_count);
 
-    let path = match destination {
-        Destination::Folder(folder) => folder.join(format!("chat-{stamp}.db")),
-        Destination::File(file) => file.clone(),
+    let (folder, name) = match destination {
+        Destination::Folder(folder) => (folder.as_path(), format!("chat-{stamp}.db").into()),
+        Destination::File(file) => {
+            let name = file.file_name().ok_or_else(|| {
+                let err = io::Error::new(io::ErrorKind::InvalidInput, "not a file name");
+                SnapshotError::Io(file.clone(), err)
+            })?;
+            let folder = match file.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            (folder, name.to_os_string())
+        }
     };
-    let folder = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    refuse_messages_folder(&path, folder)?;
+    let in_folder = |err| SnapshotError::Io(folder.to_path_buf(), err);
+    // Before creating anything, and again on the folder we really ended up with.
+    refuse_messages_folder(folder)?;
     if let Destination::Folder(folder) = destination {
-        prepare_folder(folder).map_err(|err| SnapshotError::Io(folder.clone(), err))?;
+        prepare_folder(folder).map_err(in_folder)?;
     }
+    // From here on, a symlink on the way can't be pointed somewhere else.
+    let folder = &folder.canonicalize().map_err(in_folder)?;
+    refuse_messages_folder(folder)?;
+    let path = folder.join(name);
     refuse_existing(&path)?;
 
-    let available = available_space(folder)
-        .map_err(|err| SnapshotError::Io(folder.to_path_buf(), err.into()))?;
+    let available =
+        available_space(folder).map_err(|err| SnapshotError::Io(folder.clone(), err.into()))?;
     if available < source_size_bytes {
         return Err(SnapshotError::NotEnoughSpace {
             needed: source_size_bytes,
@@ -165,12 +186,12 @@ pub fn create(
         });
     }
 
-    let partial =
-        Partial::create(&path).map_err(|err| SnapshotError::Io(folder.to_path_buf(), err))?;
+    let staging =
+        Staging::create(folder, &stamp).map_err(|err| SnapshotError::Io(folder.clone(), err))?;
     // Before any messages are in it.
-    let excluded_from_backups = exclude_from_backups(&partial.0);
+    let excluded_from_backups = exclude_from_backups(&staging.path);
 
-    let mut dst = Connection::open(&partial.0)?;
+    let mut dst = staging.open()?;
     {
         let backup = Backup::new(&tx, &mut dst)?;
         loop {
@@ -197,10 +218,8 @@ pub fn create(
     }
     drop(tx);
     close(dst)?;
-    finish(&partial.0)?;
-
-    refuse_existing(&path)?;
-    fs::rename(&partial.0, &path).map_err(|err| SnapshotError::Io(path.clone(), err))?;
+    finish(staging.open()?)?;
+    publish(&staging.path, &path)?;
 
     Ok(Snapshot {
         path,
@@ -215,8 +234,7 @@ pub fn create(
 ///
 /// `chat.db` is in WAL mode and the copy inherits that, so just reading it
 /// would create `-wal` and `-shm` files next to it.
-fn finish(path: &Path) -> Result<(), SnapshotError> {
-    let db = Connection::open(path)?;
+fn finish(db: Connection) -> Result<(), SnapshotError> {
     let mode: String = db.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
     if mode != "delete" {
         return Err(SnapshotError::Damaged(format!(
@@ -243,20 +261,58 @@ fn refuse_existing(path: &Path) -> Result<(), SnapshotError> {
     }
 }
 
-fn refuse_messages_folder(path: &Path, folder: &Path) -> Result<(), SnapshotError> {
-    let messages = source::default_chat_db().and_then(|db| db.parent()?.canonicalize().ok());
-    // The folder may not exist yet, so look at the closest one that does.
-    let real = folder.ancestors().find_map(|dir| dir.canonicalize().ok());
-    match (messages, real) {
-        (Some(messages), Some(real)) if real.starts_with(&messages) => {
-            Err(SnapshotError::InsideMessagesFolder(path.to_path_buf()))
-        }
-        _ => Ok(()),
+/// Give the finished copy its real name, unless something already has it.
+fn publish(from: &Path, to: &Path) -> Result<(), SnapshotError> {
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    // `fs::rename` would replace a file that appeared since we last looked.
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|err| match err {
+        Errno::EXIST => SnapshotError::AlreadyExists(to.to_path_buf()),
+        err => SnapshotError::Io(to.to_path_buf(), err.into()),
+    })
+}
+
+fn refuse_messages_folder(folder: &Path) -> Result<(), SnapshotError> {
+    let Some(db) = source::default_chat_db() else {
+        return Ok(());
+    };
+    let messages = db.parent().unwrap_or(&db);
+    match is_inside(folder, messages) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(SnapshotError::InsideMessagesFolder(folder.to_path_buf())),
+        Err(err) => Err(SnapshotError::Io(folder.to_path_buf(), err)),
     }
 }
 
-/// Create our snapshots folder, keep others out of it, and remove unfinished
-/// copies left by a run that was killed.
+/// Whether `folder` is `other` or in it, once symlinks are followed. Neither
+/// has to exist.
+fn is_inside(folder: &Path, other: &Path) -> io::Result<bool> {
+    Ok(resolve(folder)?.starts_with(resolve(other)?))
+}
+
+/// Follow symlinks as far as the path exists, and keep the rest as written.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    for existing in path.ancestors() {
+        let Ok(real) = existing.canonicalize() else {
+            continue;
+        };
+        let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
+        if rest.components().any(|part| part.as_os_str() == "..") {
+            break; // We can't tell where that leads.
+        }
+        return Ok(real.join(rest));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "can't tell where this path leads",
+    ))
+}
+
+/// Create our snapshots folder, keep others out of it, and remove copies that a
+/// killed run left behind.
 fn prepare_folder(folder: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -268,13 +324,18 @@ fn prepare_folder(folder: &Path) -> io::Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let ours = name.starts_with(".chat-") && name.contains(".db.partial");
+        // Finished snapshots are files, so whatever their name they stay.
+        let ours = name.starts_with(STAGING_PREFIX) && entry.file_type()?.is_dir();
         let old = || {
             let modified = entry.metadata().and_then(|meta| meta.modified());
             modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_AFTER))
         };
         if ours && old() {
-            fs::remove_file(entry.path())?;
+            // A run holds the lock for as long as it lives, even if suspended.
+            let staging = fs::File::open(entry.path())?;
+            if staging.try_lock().is_ok() {
+                fs::remove_dir_all(entry.path())?;
+            }
         }
     }
     Ok(())
@@ -289,10 +350,6 @@ fn available_space(folder: &Path) -> rustix::io::Result<u64> {
 /// stays when the file is renamed.
 #[cfg(target_os = "macos")]
 fn exclude_from_backups(path: &Path) -> bool {
-    // tmutil reads a relative path that starts with "-" as an option.
-    let Ok(path) = std::path::absolute(path) else {
-        return false;
-    };
     std::process::Command::new("/usr/bin/tmutil")
         .arg("addexclusion")
         .arg(path)
@@ -306,37 +363,71 @@ fn exclude_from_backups(_: &Path) -> bool {
     true
 }
 
-/// The copy while it is being made, next to where it will end up. Dropping it
-/// removes whatever is still under the temporary name.
-struct Partial(PathBuf);
+/// The copy while it is being made: a file in a private folder of its own, next
+/// to where it will end up. SQLite's side files land in there too, so dropping
+/// this cleans up everything of ours and nothing else.
+struct Staging {
+    folder: PathBuf,
+    path: PathBuf,
+    /// Our file, kept open so we can tell if the path stops leading to it.
+    file: fs::File,
+    /// The folder, locked so that other runs know this one is alive. Not the
+    /// file, because SQLite has its own locks on that.
+    _lock: fs::File,
+}
 
-impl Partial {
-    fn create(path: &Path) -> io::Result<Self> {
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
-        let mut hidden = OsString::from(".");
-        hidden.push(name);
-        hidden.push(".partial");
-        let partial = path.with_file_name(hidden);
-        // Private from the start. SQLite gives its side files the same mode.
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&partial)?;
-        Ok(Self(partial))
+impl Staging {
+    fn create(parent: &Path, stamp: &str) -> io::Result<Self> {
+        let folder = parent.join(format!("{STAGING_PREFIX}{stamp}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        let path = folder.join("chat.db");
+        let start = || {
+            let lock = fs::File::open(&folder)?;
+            // Some network drives can't lock. Only our own folder is ever
+            // cleaned up, and that one is on this Mac.
+            let _ = lock.try_lock();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            Ok((file, lock))
+        };
+        match start() {
+            Ok((file, lock)) => Ok(Self {
+                folder,
+                path,
+                file,
+                _lock: lock,
+            }),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&folder);
+                Err(err)
+            }
+        }
+    }
+
+    /// Open our file as a database. Never creates one: an empty database would
+    /// pass every later check. Fails if the path leads to another file, which
+    /// someone else who can write to the parent folder could arrange.
+    fn open(&self) -> Result<Connection, SnapshotError> {
+        let db = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let io = |err| SnapshotError::Io(self.path.clone(), err);
+        let ours = self.file.metadata().map_err(io)?;
+        let there = fs::symlink_metadata(&self.path).map_err(io)?;
+        if (ours.dev(), ours.ino()) != (there.dev(), there.ino()) {
+            return Err(SnapshotError::Replaced(self.path.clone()));
+        }
+        Ok(db)
     }
 }
 
-impl Drop for Partial {
+impl Drop for Staging {
     fn drop(&mut self) {
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let mut file = self.0.clone().into_os_string();
-            file.push(suffix);
-            // Already gone if the snapshot was finished.
-            let _ = fs::remove_file(file);
-        }
+        let _ = fs::remove_dir_all(&self.folder);
     }
 }
 
@@ -502,41 +593,103 @@ mod tests {
             .unwrap()
             .unsigned_abs();
         drop(db);
-        finish(&path).unwrap();
+        finish(Connection::open(&path).unwrap()).unwrap();
 
         let mut bytes = fs::read(&path).unwrap();
         let start = usize::try_from((root - 1) * page_size).unwrap();
         bytes[start..start + 100].fill(0xff);
         fs::write(&path, bytes).unwrap();
 
-        assert!(finish(&path).is_err());
+        assert!(finish(Connection::open(&path).unwrap()).is_err());
     }
 
     #[test]
-    fn clears_only_old_unfinished_copies() {
+    fn clears_only_what_a_dead_run_left() {
         let dir = TempDir::new().unwrap();
         let (source, _db) = fake_source(&dir);
         let folder = dir.path().join("snapshots");
         fs::create_dir(&folder).unwrap();
         let long_ago = SystemTime::now() - 2 * STALE_AFTER;
-        for (name, old) in [
-            (".chat-1.db.partial", true),
-            (".chat-1.db.partial-journal", true),
-            (".chat-2.db.partial", false),
-            ("chat-3.db", true),
-        ] {
-            let file = fs::File::create(folder.join(name)).unwrap();
-            if old {
-                file.set_modified(long_ago).unwrap();
-            }
-        }
+        let staging = |name: &str| {
+            let path = folder.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("chat.db"), "partial").unwrap();
+            fs::File::open(path).unwrap()
+        };
+        staging(".hermes-partial-dead")
+            .set_modified(long_ago)
+            .unwrap();
+        staging(".hermes-partial-new");
+        let suspended = staging(".hermes-partial-suspended");
+        suspended.set_modified(long_ago).unwrap();
+        suspended.try_lock().unwrap();
+        // A finished snapshot, named by someone unlucky.
+        fs::File::create(folder.join(".hermes-partial-kept.db"))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
 
-        create(&source, &Destination::Folder(folder.clone()), |_| {}).unwrap();
+        let made = create(&source, &Destination::Folder(folder.clone()), |_| {}).unwrap();
 
-        let left = names(&folder);
-        assert_eq!(left.len(), 3, "{left:?}");
-        assert!(left.contains(&".chat-2.db.partial".into()));
-        assert!(left.contains(&"chat-3.db".into()));
+        assert_eq!(
+            names(&folder),
+            [
+                ".hermes-partial-kept.db",
+                ".hermes-partial-new",
+                ".hermes-partial-suspended",
+                made.path.file_name().unwrap().to_str().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_live_run_holds_its_lock() {
+        let dir = TempDir::new().unwrap();
+        let staging = Staging::create(dir.path(), "now").unwrap();
+        assert!(fs::File::open(&staging.folder).unwrap().try_lock().is_err());
+    }
+
+    #[test]
+    fn a_copy_that_was_removed_or_replaced_is_not_used() {
+        let dir = TempDir::new().unwrap();
+        let staging = Staging::create(dir.path(), "now").unwrap();
+        staging.open().unwrap();
+
+        fs::remove_file(&staging.path).unwrap();
+        assert!(staging.open().is_err());
+        assert!(!staging.path.exists(), "it must not be created again");
+
+        let other = dir.path().join("other.db");
+        fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&other, &staging.path).unwrap();
+        assert!(matches!(staging.open(), Err(SnapshotError::Replaced(_))));
+    }
+
+    #[test]
+    fn a_file_that_appears_during_the_copy_is_kept() {
+        let dir = TempDir::new().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, "copy").unwrap();
+        fs::write(&to, "mine").unwrap();
+        assert!(matches!(
+            publish(&from, &to),
+            Err(SnapshotError::AlreadyExists(_))
+        ));
+        assert_eq!(fs::read(&to).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn recognizes_a_protected_folder_that_does_not_exist_yet() {
+        let dir = TempDir::new().unwrap();
+        let protected = dir.path().join("Library/Messages");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+
+        assert!(is_inside(&protected, &protected).unwrap());
+        assert!(is_inside(&protected.join("a/b"), &protected).unwrap());
+        assert!(is_inside(&link.join("Library/Messages/a"), &protected).unwrap());
+        assert!(!is_inside(&dir.path().join("Library/Other"), &protected).unwrap());
+        assert!(is_inside(&dir.path().join("new/../Library/Messages"), &protected).is_err());
     }
 
     #[test]
