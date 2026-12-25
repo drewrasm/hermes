@@ -64,7 +64,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows.
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
-- `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachment rows to the archive, regroups conversations and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it. Attachment **files** aren't copied yet, so every attachment is `missing` for now.
+- `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
 - No verify, sync, read API or app yet. Those are #10, #11 and the UI epic.
 
 Planned flow:
@@ -79,11 +79,14 @@ Newest first. Each one says what we chose, why, and what we rejected.
 
 ### 2026-12-25: Ingest (#9)
 
-- **All messages in one transaction, then attachment files in small batches** (files are the next PR). **Why**: an interrupted run leaves the archive as it was, but doesn't have to copy finished files again. **Rejected**: saving messages in batches (a half-read source can't say what is gone).
+- **All messages in one transaction, then attachment files in small batches**. **Why**: an interrupted run leaves the archive as it was, but doesn't have to copy finished files again. **Rejected**: saving messages in batches (a half-read source can't say what is gone).
 - **Each row is saved raw, checked by us, then parsed by the crate**. **Why**: the crate quietly uses a default for most fields it can't read, so we compare types with our own column list and report what differs. **Rejected**: trusting the crate's result; parsing Apple's rows ourselves.
 - **This Mac is known by its hardware ID**; messages from another Mac need a name (`--source-name`). **Why**: moving or renaming the archive, user or computer doesn't start a second source. A `--snapshot` without a name is taken to be from this Mac.
 - **`--archive` is always required**. **Later**: once there is an app with settings, ask the first time and remember the answer. **Rejected**: a default folder (the user should choose where a full copy of their messages goes).
 - **Ingest makes its own snapshot and deletes it on success**. After a failure it stays, and the next success removes it. One passed with `--snapshot` is never deleted.
+- **Files are cloned when the archive is on the same APFS drive**, and copied otherwise. **Why**: a clone is instant and shares the original's disk space. An ordinary copy stops while 1 GB is still free, rather than filling the drive.
+- **Files of another Mac need `--attachment-root`**, a copy of its Messages folder. **Why**: its rows point to `~/Library/Messages`, which here means this Mac's own files. Without it, only the messages are saved.
+- **A failure while copying files doesn't undo the messages**, so the snapshot is deleted then too. The next run copies what is left, and tries missing files again.
 - **The summary has counts and column names only**, so it is safe to share. It says what was copied from this Mac and never "safe to free up": the iPhone may have messages this Mac doesn't.
 
 ### 2026-12-25: Presence is tracked per source (#9)

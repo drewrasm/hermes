@@ -5,8 +5,7 @@ Design for [#8](https://github.com/drewrasm/hermes/issues/8), agreed table by ta
 `crates/hermes-core/src/schema.rs` with made-up rows only. [`GLOSSARY.md`](../GLOSSARY.md) has the
 short version of each decision.
 
-Ingest (#9) saves everything except attachment files, which come next. Verify (#10) and sync (#11)
-aren't built yet. Rules marked **ingest** below are kept by code; the schema alone doesn't enforce
+Ingest (#9) is built. Verify (#10) and sync (#11) aren't yet. Rules marked **ingest** below are kept by code; the schema alone doesn't enforce
 them.
 
 ## Two layers
@@ -204,24 +203,29 @@ checks this. In WAL mode the old pages also stay in the `-wal` file until a chec
 - Files live at `<archive>/blobs/<2 hex>/<sha256>.<ext>`. The extension lets Quick Look open them
   without Hermes; it must be 1–10 lowercase letters or digits, or it's left off. The same bytes are
   stored once, with the first extension seen.
-- Ingest writes to a temporary file while hashing, then renames, then inserts the row.
+- Ingest copies to a temporary file, hashes it, renames it, and then records a batch of files at once.
+  On one APFS drive the copy is a clone, which takes no extra space until the original changes.
+- If the database doesn't know a file in `blobs`, leave it alone. It may be left from a run that was
+  killed, but the database may also be an older copy that was put back.
 - Every Apple attachment that parses gets a row, with `copy_status`:
 
 | Status | Meaning |
 |---|---|
 | `stored` | We have the file |
-| `missing` | No path, or nothing there: in iCloud, expired, or never downloaded |
-| `unreadable` | It's there but reading failed |
+| `missing` | No path, nothing there, or an empty file: in iCloud, expired, or never downloaded |
+| `unreadable` | It's there but reading failed, or it's from another Mac and we weren't told where its files are |
 
 - One that doesn't parse has only its raw row. `v_attachment_problem` lists it as `unparsed`, since
   its file was never copied.
 - Each sync retries `missing` and `unreadable`, so downloading from iCloud heals the row. Verify must not say
   "safe to free up" while `v_attachment_problem` has rows (#28).
+- A `stored` file whose original has since grown is copied again: it was still downloading.
 - `message_attachment.part_index` says which bubble. Match on the file-transfer guid: the crate
   says Apple's join order isn't reliable.
 - Very old databases have no attachment guid. Those get
   `hermes:<message guid>:<position>` and are marked by the prefix.
-- Files nothing refers to (`v_unreferenced_blob`) are deleted after a **successful** sync only.
+- Files nothing refers to (`v_unreferenced_blob`) are deleted after a **successful** ingest or sync only.
+  The file goes before its row, so one that was missed is found again.
 
 ## Search
 

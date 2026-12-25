@@ -1,4 +1,4 @@
-//! The archive: a folder the user chose, holding the Hermes database and, later,
+//! The archive: a folder the user chose, holding the Hermes database and
 //! the attachment files.
 
 use std::{
@@ -16,6 +16,17 @@ use crate::{
 
 /// Name of the Hermes database in the archive folder.
 pub const DATABASE_NAME: &str = "hermes.db";
+/// Name of the folder in the archive with the attachment files.
+pub(crate) const BLOBS_NAME: &str = "blobs";
+
+/// Where the file with this SHA-256 is kept.
+pub(crate) fn blob_path(folder: &Path, sha256: &str, extension: Option<&str>) -> PathBuf {
+    let path = folder.join(BLOBS_NAME).join(&sha256[..2]).join(sha256);
+    match extension {
+        Some(extension) => path.with_extension(extension),
+        None => path,
+    }
+}
 
 /// An open archive. Only one can be open for writing at a time.
 #[derive(Debug)]
