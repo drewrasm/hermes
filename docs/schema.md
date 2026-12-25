@@ -11,7 +11,8 @@ them to follow; the schema alone doesn't enforce them.
 ## Two layers
 
 - **Raw tables** (`message_raw`, `chat_raw`, `attachment_raw`): Apple's rows as we found them, one
-  per guid, plus sync tracking. `message_chat_raw` and `message_attachment_raw` hold the links
+  per guid. `message_source`, `chat_source` and `attachment_source` say which sources have each one.
+  `message_chat_raw` and `message_attachment_raw` hold the links
   between them. Only ingest, sync, verify and re-parse read them.
 - **Our model** (everything else): what the app shows and queries, shaped for us.
 
@@ -25,7 +26,9 @@ message ─▶ chat, handle                       │                        mes
   ├─ message_link                             │                        attachment ─ attachment_raw
   ├─ message_attachment ─▶ attachment ─▶ file_blob
   └─ message_fts                    ▲
-reaction ─▶ chat, handle, (sticker) ┘        ingest_run: one row per ingest or sync
+reaction ─▶ chat, handle, (sticker) ┘        ingest_run ─▶ source
+
+message_raw ◀─ message_source ─▶ source      (same for chat_source, attachment_source)
 
 message_raw ◀─ message_chat_raw ─▶ chat_raw
 message_raw ◀─ message_attachment_raw ─▶ attachment_raw
@@ -34,8 +37,7 @@ message_raw ◀─ message_attachment_raw ─▶ attachment_raw
 ## Raw tables
 
 The three row tables each have `row_json` (every non-blob column of Apple's row), Apple's blobs as
-real columns, and tracking: `source_state`, `first_seen_run_id`, `last_seen_run_id`,
-`parse_version`, `parse_error`.
+real columns, `parse_version`, `parse_error`, and `captured_run_id`: the run whose copy this is.
 
 **Why keep raw data**: the parsed fields are the crate's reading of formats Apple keeps changing.
 Once the user clears their iPhone we can't fetch the originals again, so a parsing bug would be
@@ -91,6 +93,32 @@ builds a temporary one from the raw tables and runs the crate over it, for rows 
 `parse_version` is old. `parse_version` is our own counter, bumped when the crate or our mapping
 changes; it is separate from the schema version.
 
+## Sources
+
+A `source` is a device we read messages from: a Mac's `chat.db`, or an iPhone through its backups.
+Two backups of one iPhone are one source at two times. Each `ingest_run` reads one source, and
+`source_as_of_ms` is when its snapshot or backup was made.
+
+`message_source`, `chat_source` and `attachment_source` hold `source_state`, `first_seen_run_id` and
+`last_seen_run_id` **per source**. No row means that source never had it.
+
+**Why**: a Mac may hold only part of the history, so messages can exist on the iPhone alone. With one
+state per message, a full read of the Mac would mark those `gone`.
+
+**Rules (ingest)**:
+
+1. A run only changes presence for its own source, and marks rows `gone` only after reading all of it.
+2. An older snapshot or backup never overrides what a newer one from the same source said. It can
+   still add messages we don't have.
+3. We keep one raw copy per row, not one per source. Unsent wins, then the latest edit, then the newest
+   `source_as_of_ms`. The parsed rows come from that copy.
+4. An attachment that is `stored` never goes back to `missing` or `unreadable`.
+
+**Rejected**: a raw copy per source (nearly doubles the raw data for messages both devices have, for
+little benefit).
+
+Reading iPhone backups isn't built yet; these tables are ready for it.
+
 ## Identity
 
 - Apple's `guid` for messages, reactions, chats and attachments; `(address, service)` for handles.
@@ -142,11 +170,11 @@ usually stay two people. Matching them through Contacts is #32, as are display n
 | Edit (same guid) | Update the raw row and parsed rows, add `message_revision` rows |
 | Read or delivered later | Update the raw row and the times |
 | Tapback removed | A new `reaction` row with `is_removal = 1` |
-| Deleted by the user | `source_state` becomes `recoverable`, then `gone`. Nothing is removed |
+| Deleted by the user | `source_state` for that source becomes `recoverable`, then `gone`. Nothing is removed |
 | **Unsent by the sender** | Content is removed: see below |
 
 Old rows change, and ROWIDs differ between devices, so sync can't just read past the last ROWID.
-Mark rows `gone` only after a run that read the whole source.
+Mark rows `gone` only after a run that read the whole source, and only for that source.
 
 ### Unsent content is removed
 
@@ -225,3 +253,5 @@ These need real data, and none blocks the schema:
 2. What `transfer_state` and `ck_sync_state` mean, and if they tell "in iCloud" from "gone" (#28).
 3. How Apple orders a reaction being added, switched and removed.
 4. Whether Apple's own row still holds the original text after an unsend.
+5. Whether guids match between a Mac and an iPhone, SMS included. If they don't, importing a backup
+   needs its own matching step; the tables stay the same.

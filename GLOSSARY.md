@@ -14,12 +14,12 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Archive**: Hermes' own copy of your messages: the Hermes database plus the copied attachment files, in a folder the user chooses. Nothing is uploaded.
 - **Hermes database**: our SQLite database inside the archive. Its schema is ours, not Apple's (#8). Design: `docs/schema.md`.
 - **Surrogate id**: the integer `*_id` primary key on our tables. Archive-local, never Apple's ROWID, never exported; identity is the guid.
-- **Source state**: whether a row is still in the source: `present`, `recoverable` (in Apple's 30-day recently-deleted collection) or `gone`. Rows are never deleted from the archive because they left the source; unsent content is the exception.
+- **Source state**: whether a row is still in one particular source: `present`, `recoverable` (in Apple's 30-day recently-deleted collection) or `gone`. Kept per source, so a message can be gone from the Mac and present on the iPhone. Rows are never deleted from the archive because they left a source; unsent content is the exception.
 - **Raw row**: Apple's original row (JSON plus undecoded blobs) in a `*_raw` table, kept so a newer parser can re-read it. Links between raw rows are saved by guid too, so they survive a row that doesn't parse.
 - **Reaction**: a tapback event, added or removed, in our `reaction` table.
 - **Parse version**: our own counter, per message, for which interpretation of Apple's data produced the parsed columns. Separate from the schema version.
 - **Copy status**: whether an attachment's bytes are in the archive: `stored`, `missing` or `unreadable`. One whose row didn't parse is reported as `unparsed`.
-- **Source**: where messages are read from. Today that's `chat.db`; later possibly an iPhone backup.
+- **Source**: a device messages are read from. Today that's a Mac's `chat.db`; later also an iPhone, through its backups. Two backups of one iPhone are one source.
 - **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7). A full, unencrypted copy of the messages, so it is kept only as long as needed.
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
 - **Sync**: snapshot plus ingest of only what changed since last time. Runs in the background (#11).
@@ -33,7 +33,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Attachments folder**: `~/Library/Messages/Attachments`, where the files `chat.db` points to live. Some referenced files are missing (expired, offloaded to iCloud, or never downloaded).
 - **Full Disk Access (FDA)**: the macOS permission needed to read `chat.db` and the Contacts database. Without it, opening the file fails with "permission denied". Granted per app in System Settings > Privacy & Security > Full Disk Access.
 - **iCloud-only**: messages or attachments that exist in iCloud but not on this Mac. Hermes cannot read them; the user has to download them first (Messages > conversation Info > download attachments) (#28).
-- **guid**: Apple's globally unique ID for a message, chat or attachment. Stable across syncs and devices. Hermes keys its own data on these.
+- **guid**: Apple's globally unique ID for a message, chat or attachment. Stable across syncs. Expected to match across devices, but not yet checked between a Mac and an iPhone. Hermes keys its own data on these.
 - **ROWID**: SQLite's row number in `chat.db`. Not stable across devices; don't use it as an identity.
 - **Handle**: one address (phone number or email) on one service. One person can have many handles.
 - **Chat**: one row in Apple's `chat` table. A single conversation can be split across several chats (different services, duplicates).
@@ -74,6 +74,12 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-25: Presence is tracked per source (#9)
+
+- **Chose**: a `source` table, and `source_state` per source for messages, chats and attachments. Every run names its source and when that snapshot or backup was made. Rules for ingest: `docs/schema.md` > Sources.
+- **Why**: a Mac may have only part of the history, so an iPhone backup will be a second source. With one state per message, reading the Mac would mark iPhone-only messages `gone`.
+- **One raw copy per message**: unsent wins, then the latest edit, then the newest snapshot or backup. **Rejected**: a copy per source (nearly doubles the raw data for messages both devices have).
 
 ### 2026-12-23: Snapshots (#7)
 

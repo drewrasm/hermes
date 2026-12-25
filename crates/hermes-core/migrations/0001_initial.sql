@@ -1,8 +1,9 @@
 -- Hermes database, schema version 1. Design and rationale: docs/schema.md (#8).
 --
 -- Two layers:
---   *_raw tables   Apple's rows as we found them, one per Apple guid, plus sync
---                  tracking. Only ingest, sync, verify and re-parse read them.
+--   *_raw tables   Apple's rows as we found them, one per Apple guid. The
+--                  *_source tables say which sources have each one. Only
+--                  ingest, sync, verify and re-parse read them.
 --   the rest       our own model: what the app shows and queries.
 --
 -- Conventions
@@ -11,16 +12,29 @@
 --     never exported.
 --   * Times are Unix epoch milliseconds (UTC). NULL means "not set".
 --   * Booleans are INTEGER 0/1.
---   * A row is not deleted because it vanished from the source; its raw row's
---     `source_state` changes. The exception is unsent content, which we remove.
+--   * A row is not deleted because it vanished from a source; its `source_state`
+--     for that source changes. The exception is unsent content, which we remove.
 --   * Replies and reactions name their target by guid with no foreign key: the
 --     target may be missing from the source or arrive later.
 
 -- ------------------------------------------------------------ bookkeeping
 
--- One row per `hermes ingest` / `hermes sync`.
+-- A place we read messages from. Two Macs, or two iPhones, are two sources; two
+-- backups of one iPhone are the same source at different times.
+CREATE TABLE source (
+    source_id  INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL CHECK (kind IN ('mac', 'iphone_backup')),
+    source_key TEXT NOT NULL,        -- tells two devices of one kind apart
+    UNIQUE (kind, source_key)
+) STRICT;
+
+-- One row per `hermes ingest` / `hermes sync`. A run reads one source.
 CREATE TABLE ingest_run (
     run_id                    INTEGER PRIMARY KEY,
+    source_id                 INTEGER NOT NULL REFERENCES source (source_id),
+    -- When the snapshot or backup was made, not when we read it. An older one
+    -- must not override what a newer one from the same source said.
+    source_as_of_ms           INTEGER NOT NULL,
     kind                      TEXT NOT NULL CHECK (kind IN ('ingest', 'sync')),
     status                    TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
     started_at_ms             INTEGER NOT NULL,
@@ -66,9 +80,7 @@ CREATE INDEX idx_handle_participant ON handle (participant_id);
 
 CREATE TABLE chat_raw (
     guid              TEXT PRIMARY KEY,
-    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'gone')),
-    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
-    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    captured_run_id   INTEGER NOT NULL REFERENCES ingest_run (run_id), -- supplied this copy
     parse_version     INTEGER NOT NULL,
     parse_error       TEXT,          -- NULL = parsed fine
     row_json          TEXT NOT NULL CHECK (json_valid(row_json)),
@@ -78,6 +90,16 @@ CREATE TABLE chat_raw (
     links_json        TEXT NOT NULL CHECK (json_valid(links_json)),
     properties        BLOB
 ) STRICT;
+
+-- Which sources have a chat, like message_source.
+CREATE TABLE chat_source (
+    chat_guid         TEXT NOT NULL REFERENCES chat_raw (guid),
+    source_id         INTEGER NOT NULL REFERENCES source (source_id),
+    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'gone')),
+    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    PRIMARY KEY (chat_guid, source_id)
+) STRICT, WITHOUT ROWID;
 
 -- What the user sees as one thread: chats merged by ChatToHandle::dedupe, run
 -- over our own rows at the end of every ingest. Same merge rules as participant.
@@ -131,10 +153,7 @@ CREATE INDEX idx_chat_participant_handle ON chat_participant (handle_id);
 CREATE TABLE message_raw (
     raw_id            INTEGER PRIMARY KEY,
     guid              TEXT NOT NULL UNIQUE,
-    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'recoverable', 'gone')),
-    change_token      TEXT,          -- cheap fingerprint of mutable columns, defined by #11
-    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
-    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    captured_run_id   INTEGER NOT NULL REFERENCES ingest_run (run_id), -- supplied this copy
     parse_version     INTEGER NOT NULL,
     parse_error       TEXT,          -- NULL = parsed fine; else no message/reaction row may exist
     -- Apple's row refers to these by ROWID, which means nothing once the source
@@ -149,7 +168,21 @@ CREATE TABLE message_raw (
 ) STRICT;
 CREATE INDEX idx_message_raw_parse_version ON message_raw (parse_version);
 CREATE INDEX idx_message_raw_failed ON message_raw (raw_id) WHERE parse_error IS NOT NULL;
-CREATE INDEX idx_message_raw_not_present ON message_raw (source_state) WHERE source_state != 'present';
+
+-- Which sources have a message, and what state it is in there. No row means that
+-- source never had it. A run only changes rows for its own source, so a message
+-- that is only on the iPhone isn't marked gone by a read of the Mac.
+CREATE TABLE message_source (
+    message_guid      TEXT NOT NULL REFERENCES message_raw (guid),
+    source_id         INTEGER NOT NULL REFERENCES source (source_id),
+    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'recoverable', 'gone')),
+    change_token      TEXT,          -- cheap fingerprint of mutable columns, defined by #11
+    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    PRIMARY KEY (message_guid, source_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_message_source_not_present ON message_source (source_id, source_state)
+    WHERE source_state != 'present';
 
 -- Every chat Apple links a message to; there can be several. By guid and to the
 -- raw rows, so a link survives when either side doesn't parse.
@@ -233,15 +266,24 @@ CREATE TABLE file_blob (
 -- what their values mean (#28).
 CREATE TABLE attachment_raw (
     guid              TEXT PRIMARY KEY,
-    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'gone')),
-    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
-    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    captured_run_id   INTEGER NOT NULL REFERENCES ingest_run (run_id), -- supplied this copy
     parse_version     INTEGER NOT NULL,
     parse_error       TEXT,
     row_json          TEXT NOT NULL CHECK (json_valid(row_json)),
     sticker_user_info BLOB,
     attribution_info  BLOB
 ) STRICT;
+
+-- Which sources have an attachment's row, like message_source. Whether we have
+-- its file is attachment.copy_status.
+CREATE TABLE attachment_source (
+    attachment_guid   TEXT NOT NULL REFERENCES attachment_raw (guid),
+    source_id         INTEGER NOT NULL REFERENCES source (source_id),
+    source_state      TEXT NOT NULL CHECK (source_state IN ('present', 'gone')),
+    first_seen_run_id INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    last_seen_run_id  INTEGER NOT NULL REFERENCES ingest_run (run_id),
+    PRIMARY KEY (attachment_guid, source_id)
+) STRICT, WITHOUT ROWID;
 
 -- Every attachment Apple links a message to, like message_chat_raw. `position`
 -- is Apple's join order, which is not reliable for matching bubbles.
@@ -263,7 +305,8 @@ CREATE TABLE attachment (
     declared_bytes      INTEGER,
     is_sticker          INTEGER NOT NULL DEFAULT 0 CHECK (is_sticker IN (0, 1)),
     is_hidden           INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0, 1)),
-    -- Never "safe to free up" while any row is not 'stored' (#28).
+    -- Never "safe to free up" while any row is not 'stored' (#28). 'stored' never
+    -- goes back to 'missing', whatever another source or a later run finds.
     copy_status         TEXT NOT NULL CHECK (copy_status IN ('stored', 'missing', 'unreadable')),
     missing_detail      TEXT,
     blob_sha256         TEXT REFERENCES file_blob (sha256),
@@ -332,7 +375,8 @@ SELECT attachment_id, guid, transfer_name, mime_type, copy_status, missing_detai
 FROM attachment
 WHERE copy_status != 'stored'
 UNION ALL
-SELECT NULL, r.guid, NULL, NULL, 'unparsed', r.parse_error, NULL, r.last_seen_run_id
+SELECT NULL, r.guid, NULL, NULL, 'unparsed', r.parse_error, NULL,
+       (SELECT MAX(s.last_seen_run_id) FROM attachment_source s WHERE s.attachment_guid = r.guid)
 FROM attachment_raw r
 WHERE NOT EXISTS (SELECT 1 FROM attachment a WHERE a.guid = r.guid);
 
