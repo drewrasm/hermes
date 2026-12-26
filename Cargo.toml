@@ -13,3 +13,4 @@ hermes-core = { path = "crates/hermes-core" }
 # Pinned exactly: the 5.x API changed a lot from 4.x and upstream pins its own deps.
 imessage-database = "=5.0.1"
 clap = { version = "4.6", features = ["derive"] }
+serde_json = "1"

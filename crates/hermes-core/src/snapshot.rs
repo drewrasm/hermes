@@ -17,9 +17,12 @@ use std::{
     time::Duration,
 };
 
-use imessage_database::rusqlite::{
-    self, Connection, OpenFlags,
-    backup::{Backup, StepResult},
+use imessage_database::{
+    chrono::{DateTime, NaiveDateTime, Utc},
+    rusqlite::{
+        self, Connection, OpenFlags,
+        backup::{Backup, StepResult},
+    },
 };
 
 use crate::source::{self, AccessError, format_file_size};
@@ -128,6 +131,21 @@ impl std::error::Error for SnapshotError {}
 /// external drive or synced to a cloud service.
 pub fn default_folder() -> Option<PathBuf> {
     home_dir().map(|home| home.join("Library/Application Support/Hermes/snapshots"))
+}
+
+/// When a snapshot was taken, in Unix milliseconds: from the name [`create`]
+/// gave it, which survives being copied, or else from the file's own time.
+pub fn taken_at_ms(path: &Path) -> io::Result<i64> {
+    let named = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("chat-")?.strip_suffix(".db"))
+        .and_then(|stamp| NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.3fZ").ok());
+    if let Some(time) = named {
+        return Ok(time.and_utc().timestamp_millis());
+    }
+    let modified = fs::metadata(path)?.modified()?;
+    Ok(DateTime::<Utc>::from(modified).timestamp_millis())
 }
 
 /// Copy the Messages database at `source` as it is right now.
@@ -298,14 +316,18 @@ fn refuse_staging_folder(folder: &Path) -> Result<(), SnapshotError> {
 }
 
 fn refuse_messages_folder(folder: &Path) -> Result<(), SnapshotError> {
-    let Some(db) = source::default_chat_db() else {
-        return Ok(());
-    };
-    let messages = db.parent().unwrap_or(&db);
-    match is_inside(folder, messages) {
+    match in_messages_folder(folder) {
         Ok(false) => Ok(()),
         Ok(true) => Err(SnapshotError::InsideMessagesFolder(folder.to_path_buf())),
         Err(err) => Err(SnapshotError::Io(folder.to_path_buf(), err)),
+    }
+}
+
+/// Whether `path` is the Messages folder or in it. Hermes never writes there.
+pub(crate) fn in_messages_folder(path: &Path) -> io::Result<bool> {
+    match source::default_chat_db() {
+        Some(db) => is_inside(path, db.parent().unwrap_or(&db)),
+        None => Ok(false),
     }
 }
 

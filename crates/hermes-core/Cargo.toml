@@ -12,6 +12,7 @@ imessage-database.workspace = true
 # Keep the version the same as imessage-database's.
 rusqlite = { version = "0.41", features = ["backup"] }
 rustix = { version = "1", features = ["fs"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
