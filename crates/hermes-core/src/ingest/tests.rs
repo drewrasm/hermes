@@ -495,6 +495,103 @@ fn unsending_one_bubble_keeps_the_rest() {
     }
 }
 
+/// The sender took back the photo first, then the rest.
+#[test]
+fn unsending_the_rest_later_removes_it_too() {
+    let mut world = World::new();
+    world.photo_message();
+    world.body("photo", TEXT_ONLY);
+    let update = "UPDATE message SET date_edited = ?1, message_summary_info = ?2";
+    world
+        .apple
+        .execute(update, params![date(60), edit_summary(2, &[], &[0])])
+        .unwrap();
+    world.read(1000);
+    assert_eq!(world.text("photo").as_deref(), Some("menu: "));
+
+    world
+        .apple
+        .execute(update, params![date(70), edit_summary(2, &[], &[0, 1])])
+        .unwrap();
+    world.apple("UPDATE message SET attributedBody = NULL, text = NULL;");
+    world.read(2000);
+    assert_eq!(world.text("photo"), None);
+    assert!(!world.archive_contains("menu: "));
+}
+
+/// Seeing the same thing again makes what we have as new as the last look.
+#[test]
+fn a_snapshot_from_between_two_runs_does_not_override() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "as it is");
+    world.read(1000);
+    world.read(3000);
+    world.apple("UPDATE message SET text = 'as it never was at 3000'");
+    world.read(2000);
+    assert_eq!(world.text("1").as_deref(), Some("as it is"));
+}
+
+#[test]
+fn messages_are_linked_when_their_chat_or_attachment_heals() {
+    let mut world = World::new();
+    world.photo_message();
+    world.apple(
+        "UPDATE chat SET is_filtered = 'x' WHERE ROWID = 1; UPDATE attachment SET uti = x'01';",
+    );
+    world.read(1000);
+    assert_eq!(
+        world.get::<Option<i64>>("SELECT chat_id FROM message"),
+        None
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM message_attachment"),
+        0
+    );
+
+    world.apple(
+        "UPDATE chat SET is_filtered = 0 WHERE ROWID = 1; UPDATE attachment SET uti = NULL;",
+    );
+    world.read(2000);
+    assert!(
+        world
+            .get::<Option<i64>>("SELECT chat_id FROM message")
+            .is_some()
+    );
+    assert_eq!(
+        world.get::<Option<i64>>("SELECT part_index FROM message_attachment"),
+        Some(0)
+    );
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM message_fts WHERE message_fts MATCH 'salad'"),
+        1
+    );
+}
+
+#[test]
+fn totals_are_right_when_a_conversation_splits() {
+    let mut world = World::new();
+    world.apple(
+        "INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, display_name)
+             VALUES (4, 'SMS;+;chat2', 43, 'chat2', 'SMS', 'Lunch club');
+         INSERT INTO chat_handle_join VALUES (4, 1), (4, 3);",
+    );
+    world.message("1", 3, 10, "one");
+    world.message("2", 4, 20, "two");
+    assert_eq!(world.read(1000).conversations, 1);
+    world.apple("UPDATE chat SET display_name = 'Dinner club' WHERE ROWID = 4;");
+    assert_eq!(world.read(2000).conversations, 2);
+    assert_eq!(
+        world.all(
+            "SELECT concat_ws('|', display_name, message_count, last_message_at_ms)
+             FROM conversation WHERE message_count > 0 ORDER BY display_name"
+        ),
+        [
+            format!("Dinner club|1|{}", ms(20)),
+            format!("Lunch club|1|{}", ms(10))
+        ]
+    );
+}
+
 #[test]
 fn deleted_messages_stay_in_the_archive() {
     let mut world = World::new();
@@ -719,13 +816,17 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
     };
 
     world.apple("INSERT INTO chat_message_join VALUES (1, 'not a number');");
+    let mut kept = Vec::new();
     for _ in 0..2 {
         let result = run_live(&mut world.archive, &db, "name:a", &folder, &mut |_| {});
-        let Err(IngestError::AfterSnapshot(kept, _)) = result else {
+        let Err(IngestError::AfterSnapshot { path, .. }) = result else {
             panic!("{result:?}");
         };
-        // The one from the time before is gone.
-        assert_eq!(snapshots(), [kept]);
+        // The first may have messages the second no longer does.
+        kept.push(path);
+        let mut found = snapshots();
+        found.sort();
+        assert_eq!(found, kept);
     }
 
     world.apple("DELETE FROM chat_message_join WHERE message_id = 'not a number';");
@@ -748,6 +849,13 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
             Stage::Conversations
         ]
     );
+}
+
+#[test]
+fn each_archive_and_source_has_its_own_snapshots() {
+    let folders = [("/a", "name:x"), ("/b", "name:x"), ("/a", "name:y")]
+        .map(|(archive, key)| snapshot_folder(Path::new(archive), key).unwrap());
+    assert!(folders[0] != folders[1] && folders[0] != folders[2] && folders[1] != folders[2]);
 }
 
 #[test]

@@ -49,6 +49,9 @@ pub(super) struct Run<'a> {
     /// Attachments of unsent messages. Dealt with once every link is known,
     /// because another message may use the same one.
     pub unsent_attachments: HashSet<String>,
+    /// Chats and attachments that we could read for the first time in this run,
+    /// though we had them before. Their messages need linking again.
+    pub healed: HashSet<String>,
 }
 
 /// What we have of a message already.
@@ -65,6 +68,8 @@ struct Stored {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     parsed: bool,
+    /// All of it. Apple may not say how many bubbles there were.
+    unsent: bool,
     unsent_parts: i64,
     edited_at_ms: i64,
     as_of_ms: i64,
@@ -80,6 +85,7 @@ impl Run<'_> {
         on_progress(Progress::new(Stage::Attachments, 0, 1));
         self.save_attachments()?;
         self.save_messages(on_progress)?;
+        self.link_healed()?;
         for guid in &self.unsent_attachments {
             self.forget_attachment(guid)?;
         }
@@ -264,6 +270,9 @@ impl Run<'_> {
                     ])?;
             }
         }
+        if parsed.is_ok() && stored.is_some_and(|(_, was_parsed, _)| !was_parsed) {
+            self.healed.insert(guid.to_owned());
+        }
         self.saw("chat", guid, "present")?;
 
         // The newest copy says who is in the chat now. Others only add people.
@@ -386,16 +395,19 @@ impl Run<'_> {
         raw: &RawRow,
         parsed: Result<Attachment, String>,
     ) -> Result<(), IngestError> {
-        let keep = self
+        let stored: Option<(bool, i64)> = self
             .tx
             .prepare_cached(
                 "SELECT r.source_as_of_ms, a.parse_error IS NULL
                  FROM attachment_raw a JOIN ingest_run r ON r.run_id = a.captured_run_id
                  WHERE a.guid = ?1",
             )?
-            .query_row([guid], |r| Ok((r.get::<_, bool>(1)?, r.get::<_, i64>(0)?)))
-            .optional()?
-            .is_some_and(|stored| stored > (parsed.is_ok(), self.as_of_ms));
+            .query_row([guid], |r| Ok((r.get(1)?, r.get(0)?)))
+            .optional()?;
+        let keep = stored.is_some_and(|stored| stored > (parsed.is_ok(), self.as_of_ms));
+        if parsed.is_ok() && stored.is_some_and(|(was_parsed, _)| !was_parsed) {
+            self.healed.insert(guid.to_owned());
+        }
         if !keep {
             self.tx
                 .prepare_cached(
@@ -563,11 +575,24 @@ impl Run<'_> {
                 && stored.blobs[..] == raw.blobs[..]
                 && stored.parse_version == PARSE_VERSION
         });
+        // Only the parsed message says which bubble an attachment is in.
+        let healed = !self.healed.is_empty()
+            && attachments
+                .iter()
+                .filter_map(|rowid| self.attachments.get(rowid))
+                .any(|guid| self.healed.contains(guid));
 
         let mut written = None;
-        if unchanged {
-            if let Some(problem) = stored.as_ref().and_then(|s| s.problem.as_ref()) {
+        if unchanged && !healed {
+            let stored = stored.as_ref();
+            if let Some(problem) = stored.and_then(|s| s.problem.as_ref()) {
                 self.report.problem("message", problem);
+            }
+            // The same copy, seen later. Something older can't replace it now.
+            if stored.is_some_and(|stored| stored.rank.as_of_ms < self.as_of_ms) {
+                self.tx
+                    .prepare_cached("UPDATE message_raw SET captured_run_id = ?2 WHERE guid = ?1")?
+                    .execute(params![guid, self.run_id])?;
             }
         } else {
             let parsed = match &raw.problem {
@@ -587,6 +612,7 @@ impl Run<'_> {
             }
             let rank = Rank {
                 parsed: parsed.is_ok(),
+                unsent: parsed.as_ref().is_ok_and(Parsed::is_unsent),
                 unsent_parts: parsed.as_ref().map_or(0, Parsed::unsent_parts),
                 edited_at_ms: parsed
                     .as_ref()
@@ -598,10 +624,10 @@ impl Run<'_> {
             match &stored {
                 Some(stored) if stored.rank > rank => {}
                 _ => {
-                    if stored.is_some() {
-                        self.report.messages_changed += 1;
-                    } else {
+                    if stored.is_none() {
                         self.report.messages_new += 1;
+                    } else if !unchanged {
+                        self.report.messages_changed += 1;
                     }
                     let handles = [handle, other_handle]
                         .map(|rowid| rowid.and_then(|rowid| self.handles.get(&rowid).copied()));
@@ -665,7 +691,8 @@ impl Run<'_> {
                         w.parse_error,
                         (SELECT COUNT(*) FROM message_part p
                          WHERE p.message_id = m.message_id AND p.kind = 'unsent'),
-                        coalesce(m.edited_at_ms, 0), r.source_as_of_ms, w.parse_version
+                        coalesce(m.edited_at_ms, 0), r.source_as_of_ms, w.parse_version,
+                        coalesce(m.is_unsent, 0)
                  FROM message_raw w
                  JOIN ingest_run r ON r.run_id = w.captured_run_id
                  LEFT JOIN message m ON m.guid = w.guid
@@ -678,6 +705,7 @@ impl Run<'_> {
                     blobs: [r.get(1)?, r.get(2)?, r.get(3)?],
                     rank: Rank {
                         parsed: problem.is_none(),
+                        unsent: r.get(9)?,
                         unsent_parts: r.get(5)?,
                         edited_at_ms: r.get(6)?,
                         as_of_ms: r.get(7)?,
@@ -961,17 +989,7 @@ impl Run<'_> {
                 .execute(params![guid, attachment, position as i64])?;
         }
         if was_written || changed > 0 {
-            // Links we have, whether or not this source still does.
-            self.tx
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO message_attachment (message_id, attachment_id)
-                     SELECT m.message_id, a.attachment_id
-                     FROM message_attachment_raw l
-                     JOIN message m ON m.guid = l.message_guid
-                     JOIN attachment a ON a.guid = l.attachment_guid
-                     WHERE l.message_guid = ?1",
-                )?
-                .execute([guid])?;
+            self.show_attachments(guid)?;
             for (attachment, part) in part_of {
                 self.tx
                     .prepare_cached(
@@ -985,6 +1003,42 @@ impl Run<'_> {
         }
         self.unsent_attachments.extend(forget);
         Ok(changed)
+    }
+
+    /// Link messages to the chats and attachments we can read now, including
+    /// messages this source no longer has.
+    fn link_healed(&self) -> rusqlite::Result<()> {
+        for healed in &self.healed {
+            let messages: Vec<String> = self
+                .tx
+                .prepare_cached(
+                    "SELECT message_guid FROM message_chat_raw WHERE chat_guid = ?1
+                     UNION
+                     SELECT message_guid FROM message_attachment_raw WHERE attachment_guid = ?1",
+                )?
+                .query_map([healed], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for message in messages {
+                self.show_attachments(&message)?;
+                self.link_model(&message)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give a message the attachments it is linked to, whether or not this
+    /// source still has the links.
+    fn show_attachments(&self, guid: &str) -> rusqlite::Result<usize> {
+        self.tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO message_attachment (message_id, attachment_id)
+                 SELECT m.message_id, a.attachment_id
+                 FROM message_attachment_raw l
+                 JOIN message m ON m.guid = l.message_guid
+                 JOIN attachment a ON a.guid = l.attachment_guid
+                 WHERE l.message_guid = ?1",
+            )?
+            .execute([guid])
     }
 
     /// Fill in what depends on a message's links: its chat, a sticker reaction's

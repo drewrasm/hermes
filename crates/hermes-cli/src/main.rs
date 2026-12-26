@@ -186,7 +186,7 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
         }
         Err(err) => {
             let cause = match &err {
-                IngestError::AfterSnapshot(_, cause) => cause,
+                IngestError::AfterSnapshot { err, .. } => err,
                 err => err,
             };
             match cause {
@@ -194,14 +194,28 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
                 err => eprintln!("Nothing was saved: {err}"),
             }
             if let IngestError::UnknownMac = cause {
-                eprintln!("Give it a name with --source-name <name>.");
+                match input {
+                    Input::Live(db) => eprintln!(
+                        "Give it a name with --db '{}' --source-name <name>.",
+                        db.display()
+                    ),
+                    Input::Snapshot(_) => eprintln!("Give it a name with --source-name <name>."),
+                }
             }
-            if let IngestError::AfterSnapshot(path, _) = &err {
+            if let IngestError::AfterSnapshot {
+                path,
+                excluded_from_backups,
+                ..
+            } = &err
+            {
                 eprintln!(
                     "The snapshot, an unencrypted copy of your messages, is still at {}. \
                      The next successful run deletes it.",
                     path.display()
                 );
+                if !excluded_from_backups {
+                    warn_backed_up();
+                }
             }
             ExitCode::FAILURE
         }
@@ -228,6 +242,12 @@ fn show(now: Progress, last: &mut Option<(Stage, u64)>) {
         Stage::Snapshot | Stage::Messages => eprint!("\r{stage}: {percent}%"),
         _ => eprint!("\r{stage}..."),
     }
+}
+
+fn warn_backed_up() {
+    eprintln!(
+        "Warning: could not exclude the snapshot from Time Machine, so a backup may have a copy."
+    );
 }
 
 /// Counts and column names only: this may end up in a bug report.
@@ -264,6 +284,9 @@ fn summarize(report: &Report) {
     }
     if report.outdated {
         println!("The archive already has a newer copy, so this one only added to it.");
+    }
+    if report.snapshot_backed_up {
+        warn_backed_up();
     }
     if let Some(path) = &report.leftover_snapshot {
         eprintln!(

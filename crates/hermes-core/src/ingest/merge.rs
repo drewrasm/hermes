@@ -83,7 +83,8 @@ pub(super) struct NewHandle {
 /// Save handles we don't have, and regroup them all into people. Returns our id
 /// for each of `found`, in order.
 ///
-/// An older snapshot (`fill_only`) can't change a person id we already have.
+/// An older snapshot (`fill_only`) can't change a person id we already have. No
+/// id means Apple hasn't worked out who it is, so it never clears one.
 pub(super) fn save_handles(
     tx: &Transaction<'_>,
     run_id: i64,
@@ -277,6 +278,7 @@ pub(super) fn save_conversations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let representatives = ChatToHandle::representatives(&labels, &chats, &activity, &members);
 
     let groups = groups_from(labels);
+    let mut assigned = Vec::with_capacity(groups.len());
     for (chat_ids, assignment) in groups.iter().zip(assign(&groups, &current)) {
         let conversation = match assignment.id {
             Some(id) => id,
@@ -302,6 +304,10 @@ pub(super) fn save_conversations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             )?
             .execute([*chat, conversation])?;
         }
+        assigned.push((conversation, chat_ids));
+    }
+    // The totals need every chat to be in its final place.
+    for (conversation, chat_ids) in assigned {
         let Some(first) = chat_ids.first() else {
             continue;
         };

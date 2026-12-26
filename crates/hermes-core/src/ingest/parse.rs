@@ -80,6 +80,11 @@ pub(super) struct Link {
 }
 
 impl Parsed {
+    /// The whole message was unsent.
+    pub fn is_unsent(&self) -> bool {
+        matches!(&self.content, Content::Message(body) if body.is_unsent)
+    }
+
     /// How many bubbles were unsent.
     pub fn unsent_parts(&self) -> i64 {
         match &self.content {

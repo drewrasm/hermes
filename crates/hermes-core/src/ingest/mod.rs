@@ -16,6 +16,7 @@ mod tests;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, fs, io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +24,7 @@ use std::{
 use imessage_database::{
     chrono::{Local, TimeZone},
     error::table::TableError,
-    rusqlite::{self, Connection, OptionalExtension, params},
+    rusqlite::{self, Connection, TransactionBehavior, params},
     tables::capabilities::Capabilities,
 };
 
@@ -106,6 +107,8 @@ pub struct Report {
     pub outdated: bool,
     /// The snapshot we made and could not delete, if so.
     pub leftover_snapshot: Option<PathBuf>,
+    /// Time Machine may have copied the snapshot we made.
+    pub snapshot_backed_up: bool,
 }
 
 impl Report {
@@ -129,7 +132,12 @@ pub enum IngestError {
     Sqlite(rusqlite::Error),
     Io(PathBuf, io::Error),
     /// Something went wrong after we made a snapshot, which is still there.
-    AfterSnapshot(PathBuf, Box<IngestError>),
+    AfterSnapshot {
+        path: PathBuf,
+        /// False if Time Machine may have copied it.
+        excluded_from_backups: bool,
+        err: Box<IngestError>,
+    },
 }
 
 impl From<rusqlite::Error> for IngestError {
@@ -165,7 +173,7 @@ impl fmt::Display for IngestError {
             Self::Source(err) => write!(f, "can't read the messages: {err}"),
             Self::Sqlite(err) => write!(f, "database error: {err}"),
             Self::Io(path, err) => write!(f, "{}: {err}", path.display()),
-            Self::AfterSnapshot(_, err) => write!(f, "{err}"),
+            Self::AfterSnapshot { err, .. } => write!(f, "{err}"),
         }
     }
 }
@@ -173,8 +181,20 @@ impl fmt::Display for IngestError {
 impl std::error::Error for IngestError {}
 
 /// Where [`run`] puts the snapshots it makes, apart from those the user made.
-fn snapshot_folder() -> Option<PathBuf> {
-    snapshot::default_folder().map(|folder| folder.join("ingest"))
+/// Each archive and source has its own folder, so that cleaning up after one
+/// can't take what another still needs.
+fn snapshot_folder(archive: &Path, key: &str) -> Option<PathBuf> {
+    // FNV-1a, because the standard library's hash may change between versions.
+    let hash = archive
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .chain(&[0])
+        .chain(key.as_bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    snapshot::default_folder().map(|folder| folder.join("ingest").join(format!("{hash:016x}")))
 }
 
 /// Save everything in `input` to the archive.
@@ -198,7 +218,7 @@ pub fn run(
         }
         Input::Live(db) => db,
     };
-    let folder = snapshot_folder().ok_or_else(|| {
+    let folder = snapshot_folder(archive.folder(), &key).ok_or_else(|| {
         let err = io::Error::new(io::ErrorKind::NotFound, "no home directory");
         IngestError::Io(PathBuf::from("~"), err)
     })?;
@@ -224,16 +244,21 @@ fn run_live(
         err => IngestError::Snapshot(err),
     })?;
     let result = save(archive, &made.path, key, made.taken_at_ms, on_progress);
-    // A failed run leaves its snapshot for a retry. Now there's a newer one.
-    remove_older_snapshots(folder, &made.path);
     match result {
         Ok(mut report) => {
+            report.snapshot_backed_up = !made.excluded_from_backups;
+            // Failed runs leave theirs for a retry, which this was.
+            remove_older_snapshots(folder, &made.path);
             if fs::remove_file(&made.path).is_err() {
                 report.leftover_snapshot = Some(made.path);
             }
             Ok(report)
         }
-        Err(err) => Err(IngestError::AfterSnapshot(made.path, Box::new(err))),
+        Err(err) => Err(IngestError::AfterSnapshot {
+            path: made.path,
+            excluded_from_backups: made.excluded_from_backups,
+            err: Box::new(err),
+        }),
     }
 }
 
@@ -282,15 +307,6 @@ fn save(
         [key],
         |r| r.get(0),
     )?;
-    let newest: Option<i64> = db
-        .query_row(
-            "SELECT MAX(source_as_of_ms) FROM ingest_run
-             WHERE source_id = ?1 AND status = 'complete'",
-            [source_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
     db.execute(
         "INSERT INTO ingest_run (source_id, source_as_of_ms, kind, status, started_at_ms,
                                  imessage_database_version, source_columns)
@@ -307,7 +323,6 @@ fn save(
 
     let report = Report {
         shape,
-        outdated: newest.is_some_and(|newest| newest > as_of_ms),
         ..Report::default()
     };
     let result = save_all(&src, db, source_id, run_id, as_of_ms, report, on_progress);
@@ -328,10 +343,19 @@ fn save_all(
     source_id: i64,
     run_id: i64,
     as_of_ms: i64,
-    report: Report,
+    mut report: Report,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
-    let tx = db.transaction()?;
+    // Some drives can't lock the archive's folder. Taking SQLite's lock before
+    // looking keeps another run from finishing between that and our changes.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let newest: Option<i64> = tx.query_row(
+        "SELECT MAX(source_as_of_ms) FROM ingest_run
+         WHERE source_id = ?1 AND status = 'complete'",
+        [source_id],
+        |r| r.get(0),
+    )?;
+    report.outdated = newest.is_some_and(|newest| newest > as_of_ms);
     let mut run = store::Run {
         src,
         tx: &tx,
@@ -346,6 +370,7 @@ fn save_all(
         chats: HashMap::new(),
         attachments: HashMap::new(),
         unsent_attachments: HashSet::new(),
+        healed: HashSet::new(),
     };
     run.everything(on_progress)?;
     let mut report = run.report;

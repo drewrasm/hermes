@@ -131,7 +131,10 @@ impl Archive {
         }
         let mut db = Connection::open_with_flags(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            // Following a link could write outside the folder we checked.
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         schema::configure(&db)?;
         schema::migrate(&mut db)?;
@@ -211,6 +214,19 @@ mod tests {
             Err(ArchiveError::NoParent(_))
         ));
         assert!(!dir.path().join("drive").exists());
+    }
+
+    #[test]
+    fn does_not_follow_a_link_out_of_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, linked) = (dir.path().join("real"), dir.path().join("linked"));
+        drop(Archive::open(&real).unwrap());
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(real.join(DATABASE_NAME), linked.join(DATABASE_NAME)).unwrap();
+        assert!(matches!(
+            Archive::open(&linked),
+            Err(ArchiveError::Schema(_))
+        ));
     }
 
     #[test]

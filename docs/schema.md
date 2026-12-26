@@ -117,8 +117,8 @@ state per message, a full read of the Mac would mark those `gone`.
 2. An older snapshot or backup never overrides what a newer one from the same source said. It can
    still add messages we don't have. Those are saved as `gone`, since the newer one didn't have them.
 3. We keep one raw copy per guid, not one per source. One that parses beats one that doesn't, then
-   unsent wins, then the latest edit, then the newest `source_as_of_ms`. The parsed rows come from that
-   copy.
+   unsent wins (all of it, then the most bubbles), then the latest edit, then the newest `source_as_of_ms`. The parsed rows come from that
+   copy. Seeing the same copy again makes it as new as the last look.
 4. An attachment that is `stored` never goes back to `missing` or `unreadable`. Counting one as stored
    because another device has the file needs #37 first.
 
