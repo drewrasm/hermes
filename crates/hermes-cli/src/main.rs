@@ -50,7 +50,7 @@ enum Command {
     /// Copy your messages into a Hermes archive.
     ///
     /// Safe to repeat: it adds what's new and never removes messages you've
-    /// since deleted. Attachment files are not copied yet.
+    /// since deleted.
     Ingest {
         /// Folder for the archive: a new or empty one, or an existing archive
         #[arg(long)]
@@ -67,6 +67,10 @@ enum Command {
         /// the same name every time
         #[arg(long, requires = "input", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         source_name: Option<String>,
+        /// Copy of the Messages folder to take attachment files from, if the
+        /// messages are from another Mac: the folder with Attachments in it
+        #[arg(long)]
+        attachment_root: Option<String>,
     },
 }
 
@@ -82,6 +86,7 @@ fn main() -> ExitCode {
             db,
             snapshot,
             source_name,
+            attachment_root,
         } => {
             let input = match (snapshot, db.or_else(source::default_chat_db)) {
                 (Some(snapshot), _) => Input::Snapshot(snapshot),
@@ -92,7 +97,7 @@ fn main() -> ExitCode {
                 }
             };
             let mac = source_name.map_or(Mac::This, Mac::Named);
-            run_ingest(&archive, &input, &mac)
+            run_ingest(&archive, &input, &mac, attachment_root.as_deref())
         }
     }
 }
@@ -152,7 +157,7 @@ fn take_snapshot(db: Option<PathBuf>, out: Option<PathBuf>) -> ExitCode {
     }
 }
 
-fn run_ingest(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
+fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&str>) -> ExitCode {
     let mut archive = match Archive::open(folder) {
         Ok(archive) => archive,
         Err(err) => {
@@ -171,7 +176,7 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
 
     let show_progress = stderr().is_terminal();
     let mut last = None;
-    let result = ingest::run(&mut archive, input, mac, |now| {
+    let result = ingest::run(&mut archive, input, mac, attachment_root, |now| {
         if show_progress {
             show(now, &mut last);
         }
@@ -191,6 +196,10 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
             };
             match cause {
                 IngestError::Access(err) => access_failed(err),
+                IngestError::Files(err) => eprintln!(
+                    "Your messages were saved, but not every attachment file: {err}\n\
+                     Run it again to continue from here."
+                ),
                 err => eprintln!("Nothing was saved: {err}"),
             }
             if let IngestError::UnknownMac = cause {
@@ -237,9 +246,10 @@ fn show(now: Progress, last: &mut Option<(Stage, u64)>) {
         Stage::Attachments => "Reading attachments",
         Stage::Messages => "Saving messages",
         Stage::Conversations => "Grouping conversations",
+        Stage::Files => "Copying attachment files",
     };
     match now.stage {
-        Stage::Snapshot | Stage::Messages => eprint!("\r{stage}: {percent}%"),
+        Stage::Snapshot | Stage::Messages | Stage::Files => eprint!("\r{stage}: {percent}%"),
         _ => eprint!("\r{stage}..."),
     }
 }
@@ -265,9 +275,26 @@ fn summarize(report: &Report) {
     }
     println!("Conversations: {}", report.conversations);
     println!(
-        "Attachments: {} (files not copied yet)",
-        report.attachments_seen
+        "Attachments: {}, with {} files in the archive ({} copied now, {})",
+        report.attachments_seen,
+        report.attachments_stored,
+        report.files_copied,
+        source::format_file_size(report.bytes_copied)
     );
+    for (what, reasons) in [
+        (
+            "No file found (may be in iCloud, or expired)",
+            &report.attachments_missing,
+        ),
+        ("Could not be read", &report.attachments_unreadable),
+    ] {
+        if !reasons.is_empty() {
+            println!("{what}:");
+            for (why, count) in reasons {
+                println!("  {why}: {count}");
+            }
+        }
+    }
     if !report.problems.is_empty() {
         println!("Not fully understood:");
         for (why, count) in &report.problems {
@@ -295,8 +322,12 @@ fn summarize(report: &Report) {
         );
     }
     println!(
-        "Done, except for attachment files. Your iPhone may have messages this Mac doesn't, \
-         so don't delete anything yet."
+        "{} Your iPhone or iCloud may have more, so don't delete anything yet.",
+        if report.attachments_unreadable.is_empty() {
+            "Everything readable was copied."
+        } else {
+            "Messages were copied, but not every attachment."
+        }
     );
 }
 

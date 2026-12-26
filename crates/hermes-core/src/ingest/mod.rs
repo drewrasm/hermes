@@ -1,11 +1,12 @@
 //! Ingest: read a snapshot and save what's in it to the archive (#9).
 //!
 //! Messages, chats, people and reactions are saved in one transaction, so an
-//! interrupted run leaves the archive as it was. Attachment files aren't copied
-//! yet: their rows are saved as `missing`.
+//! interrupted run leaves the archive as it was. Attachment files are copied
+//! after that, in small batches.
 //!
 //! The rules for combining sources and runs are in `docs/schema.md` > Sources.
 
+mod files;
 mod merge;
 mod parse;
 mod shape;
@@ -25,9 +26,10 @@ use imessage_database::{
     chrono::{Local, TimeZone},
     error::table::TableError,
     rusqlite::{self, Connection, TransactionBehavior, params},
-    tables::capabilities::Capabilities,
+    tables::{attachment::Attachment, capabilities::Capabilities},
 };
 
+use self::files::{Files, Root};
 pub use self::shape::ShapeReport;
 use crate::{
     archive::{Archive, ArchiveError},
@@ -63,10 +65,11 @@ pub enum Stage {
     Attachments,
     Messages,
     Conversations,
+    Files,
 }
 
 /// How far a stage has got. The unit depends on the stage: bytes for a
-/// snapshot, messages for messages.
+/// snapshot, messages for messages, attachments for files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub stage: Stage,
@@ -92,8 +95,15 @@ pub struct Report {
     /// Edited, read or otherwise different from the copy we had.
     pub messages_changed: u64,
     pub attachments_seen: u64,
-    /// Attachments in the archive, from any source, whose file we don't have.
-    pub attachments_missing: u64,
+    /// Of this source's attachments, those whose file is in the archive.
+    pub attachments_stored: u64,
+    /// Those that have no file here, by reason. It may still be in iCloud.
+    pub attachments_missing: BTreeMap<String, u64>,
+    /// Those that may have a file we could not read, by reason.
+    pub attachments_unreadable: BTreeMap<String, u64>,
+    /// What this run added.
+    pub files_copied: u64,
+    pub bytes_copied: u64,
     /// Date of the first and last message in this source, in Unix milliseconds.
     pub first_message_ms: Option<i64>,
     pub last_message_ms: Option<i64>,
@@ -117,7 +127,8 @@ impl Report {
     }
 }
 
-/// Why nothing was saved. The archive is as it was before the run.
+/// Why a run failed. The archive is as it was before, except after
+/// [`IngestError::Files`].
 #[derive(Debug)]
 pub enum IngestError {
     Access(AccessError),
@@ -131,6 +142,15 @@ pub enum IngestError {
     Source(TableError),
     Sqlite(rusqlite::Error),
     Io(PathBuf, io::Error),
+    /// The attachment folder has no `Attachments` folder in it.
+    NoAttachments(PathBuf),
+    NotEnoughSpace {
+        needed: u64,
+        available: u64,
+    },
+    /// Everything but the attachment files was saved, and so were the files
+    /// copied before this happened. The next run continues from there.
+    Files(Box<IngestError>),
     /// Something went wrong after we made a snapshot, which is still there.
     AfterSnapshot {
         path: PathBuf,
@@ -173,6 +193,18 @@ impl fmt::Display for IngestError {
             Self::Source(err) => write!(f, "can't read the messages: {err}"),
             Self::Sqlite(err) => write!(f, "database error: {err}"),
             Self::Io(path, err) => write!(f, "{}: {err}", path.display()),
+            Self::NoAttachments(path) => write!(
+                f,
+                "{} has no Attachments folder in it; choose a copy of the whole Messages folder",
+                path.display()
+            ),
+            Self::NotEnoughSpace { needed, available } => write!(
+                f,
+                "not enough disk space: need {}, have {}",
+                source::format_file_size(*needed),
+                source::format_file_size(*available)
+            ),
+            Self::Files(err) => write!(f, "could not copy every attachment file: {err}"),
             Self::AfterSnapshot { err, .. } => write!(f, "{err}"),
         }
     }
@@ -200,13 +232,26 @@ fn snapshot_folder(archive: &Path, key: &str) -> Option<PathBuf> {
 /// Save everything in `input` to the archive.
 ///
 /// Can be repeated: messages we have already are only updated if they changed.
+///
+/// `attachment_root` is a copy of the Messages folder the attachment files are
+/// in. Without it, they are looked up in this user's own, but only if the
+/// messages are from this Mac.
 pub fn run(
     archive: &mut Archive,
     input: &Input,
     mac: &Mac,
+    attachment_root: Option<&str>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = source_key(mac)?;
+    let root = match (attachment_root, mac) {
+        (Some(root), _) if !Path::new(root).join("Attachments").is_dir() => {
+            return Err(IngestError::NoAttachments(root.into()));
+        }
+        (Some(root), _) => Root::In(root.trim_end_matches('/').to_owned()),
+        (None, Mac::This) => Root::Here,
+        (None, Mac::Named(_)) => Root::Unknown,
+    };
     let db = match input {
         Input::Snapshot(path) => {
             let as_of = snapshot::taken_at_ms(path).map_err(|err| match err.kind() {
@@ -214,7 +259,7 @@ pub fn run(
                 io::ErrorKind::PermissionDenied => IngestError::Access(AccessError::Denied),
                 _ => IngestError::Io(path.clone(), err),
             })?;
-            return save(archive, path, &key, as_of, &mut on_progress);
+            return save(archive, path, &key, as_of, &root, &mut on_progress);
         }
         Input::Live(db) => db,
     };
@@ -222,7 +267,7 @@ pub fn run(
         let err = io::Error::new(io::ErrorKind::NotFound, "no home directory");
         IngestError::Io(PathBuf::from("~"), err)
     })?;
-    run_live(archive, db, &key, &folder, &mut on_progress)
+    run_live(archive, db, &key, &folder, &root, &mut on_progress)
 }
 
 fn run_live(
@@ -230,6 +275,7 @@ fn run_live(
     db: &Path,
     key: &str,
     folder: &Path,
+    root: &Root,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let made = snapshot::create(db, &Destination::Folder(folder.to_path_buf()), |now| {
@@ -243,22 +289,39 @@ fn run_live(
         SnapshotError::Access(err) => IngestError::Access(err),
         err => IngestError::Snapshot(err),
     })?;
-    let result = save(archive, &made.path, key, made.taken_at_ms, on_progress);
+    let result = save(
+        archive,
+        &made.path,
+        key,
+        made.taken_at_ms,
+        root,
+        on_progress,
+    );
+    let after_snapshot = |err| IngestError::AfterSnapshot {
+        path: made.path.clone(),
+        excluded_from_backups: made.excluded_from_backups,
+        err: Box::new(err),
+    };
     match result {
         Ok(mut report) => {
             report.snapshot_backed_up = !made.excluded_from_backups;
             // Failed runs leave theirs for a retry, which this was.
             remove_older_snapshots(folder, &made.path);
             if fs::remove_file(&made.path).is_err() {
-                report.leftover_snapshot = Some(made.path);
+                report.leftover_snapshot = Some(made.path.clone());
             }
             Ok(report)
         }
-        Err(err) => Err(IngestError::AfterSnapshot {
-            path: made.path,
-            excluded_from_backups: made.excluded_from_backups,
-            err: Box::new(err),
-        }),
+        // The messages are saved, so the snapshot has nothing more to give, and
+        // the drive may be full.
+        Err(err @ IngestError::Files(_)) => {
+            remove_older_snapshots(folder, &made.path);
+            match fs::remove_file(&made.path) {
+                Ok(()) => Err(err),
+                Err(_) => Err(after_snapshot(err)),
+            }
+        }
+        Err(err) => Err(after_snapshot(err)),
     }
 }
 
@@ -285,11 +348,13 @@ fn save(
     snapshot: &Path,
     key: &str,
     as_of_ms: i64,
+    root: &Root,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let src = source::connect(snapshot).map_err(IngestError::Access)?;
     src.set_prepared_statement_cache_capacity(32);
     let (shape, source_columns) = shape::check(&src)?;
+    let archive_folder = archive.folder().to_path_buf();
     let db = &mut archive.db;
 
     // We hold the archive's lock, so whatever is still marked running isn't.
@@ -326,15 +391,79 @@ fn save(
         ..Report::default()
     };
     let result = save_all(&src, db, source_id, run_id, as_of_ms, report, on_progress);
-    if let Err(err) = &result {
-        // The first error is the one that matters.
+    let (mut report, wanted) = match result {
+        Ok(saved) => saved,
+        Err(err) => {
+            // The first error is the one that matters.
+            let _ = db.execute(
+                "UPDATE ingest_run SET status = 'failed', error = ?2, finished_at_ms = ?3
+                 WHERE run_id = ?1",
+                params![run_id, err.to_string(), now_ms()],
+            );
+            return Err(err);
+        }
+    };
+
+    let mut files = Files {
+        db: &mut *db,
+        folder: &archive_folder,
+        root,
+        run_id,
+        outdated: report.outdated,
+    };
+    let copied = files
+        .copy(&wanted, &mut report, on_progress)
+        .and_then(|()| files.remove_unused())
+        .and_then(|()| count_attachments(db, source_id, run_id, &mut report));
+    if let Err(err) = copied {
+        let err = IngestError::Files(Box::new(err));
+        // Still a complete run: we know everything this source has.
         let _ = db.execute(
-            "UPDATE ingest_run SET status = 'failed', error = ?2, finished_at_ms = ?3
-             WHERE run_id = ?1",
+            "UPDATE ingest_run SET error = ?2, finished_at_ms = ?3 WHERE run_id = ?1",
             params![run_id, err.to_string(), now_ms()],
         );
+        return Err(err);
     }
-    result
+    Ok(report)
+}
+
+/// Count which of this source's attachments we have, and why not the others.
+fn count_attachments(
+    db: &Connection,
+    source_id: i64,
+    run_id: i64,
+    report: &mut Report,
+) -> Result<(), IngestError> {
+    let mut statement = db.prepare(
+        "SELECT coalesce(a.copy_status, 'unparsed'), coalesce(a.missing_detail, 'unknown format'),
+                COUNT(*)
+         FROM attachment_source s LEFT JOIN attachment a ON a.guid = s.attachment_guid
+         WHERE s.source_id = ?1 AND s.source_state != 'gone' GROUP BY 1, 2",
+    )?;
+    let mut rows = statement.query([source_id])?;
+    while let Some(row) = rows.next()? {
+        let (status, why): (String, String) = (row.get(0)?, row.get(1)?);
+        let count = row.get::<_, i64>(2)? as u64;
+        match status.as_str() {
+            "stored" => report.attachments_stored += count,
+            "missing" => *report.attachments_missing.entry(why).or_default() += count,
+            _ => *report.attachments_unreadable.entry(why).or_default() += count,
+        }
+    }
+    let without = report.attachments_missing.values().sum::<u64>()
+        + report.attachments_unreadable.values().sum::<u64>();
+    db.execute(
+        "UPDATE ingest_run SET attachments_stored = ?2, attachments_missing = ?3,
+                               finished_at_ms = ?4
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            report.attachments_stored as i64,
+            without as i64,
+            now_ms()
+        ],
+    )?;
+    Ok(())
 }
 
 fn save_all(
@@ -345,7 +474,7 @@ fn save_all(
     as_of_ms: i64,
     mut report: Report,
     on_progress: &mut impl FnMut(Progress),
-) -> Result<Report, IngestError> {
+) -> Result<(Report, Vec<(String, Attachment)>), IngestError> {
     // Some drives can't lock the archive's folder. Taking SQLite's lock before
     // looking keeps another run from finishing between that and our changes.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -371,9 +500,10 @@ fn save_all(
         attachments: HashMap::new(),
         unsent_attachments: HashSet::new(),
         healed: HashSet::new(),
+        wanted: Vec::new(),
     };
     run.everything(on_progress)?;
-    let mut report = run.report;
+    let (mut report, wanted) = (run.report, run.wanted);
 
     (report.first_message_ms, report.last_message_ms) = tx.query_row(
         "SELECT MIN(m.sent_at_ms), MAX(m.sent_at_ms)
@@ -389,12 +519,11 @@ fn save_all(
     };
     report.conversations =
         count("SELECT COUNT(*) FROM conversation WHERE merged_into IS NULL AND message_count > 0")?;
-    report.attachments_missing = count("SELECT COUNT(*) FROM v_attachment_problem")?;
 
     tx.execute(
         "UPDATE ingest_run
          SET status = 'complete', finished_at_ms = ?2, messages_seen = ?3, messages_new = ?4,
-             messages_changed = ?5, attachments_missing = ?6, parse_failures = ?7
+             messages_changed = ?5, parse_failures = ?6
          WHERE run_id = ?1",
         params![
             run_id,
@@ -402,12 +531,11 @@ fn save_all(
             report.messages_seen as i64,
             report.messages_new as i64,
             report.messages_changed as i64,
-            report.attachments_missing as i64,
             report.problems.values().sum::<u64>() as i64
         ],
     )?;
     tx.commit()?;
-    Ok(report)
+    Ok((report, wanted))
 }
 
 fn now_ms() -> i64 {

@@ -52,6 +52,8 @@ pub(super) struct Run<'a> {
     /// Chats and attachments that we could read for the first time in this run,
     /// though we had them before. Their messages need linking again.
     pub healed: HashSet<String>,
+    /// Attachments that parsed, whose files are copied afterwards.
+    pub wanted: Vec<(String, Attachment)>,
 }
 
 /// What we have of a message already.
@@ -383,7 +385,10 @@ impl Run<'_> {
             if let Err(problem) = &parsed {
                 self.report.problem("attachment", problem);
             }
-            self.save_attachment(&guid, &raw, parsed)?;
+            self.save_attachment(&guid, &raw, &parsed)?;
+            if let Ok(attachment) = parsed {
+                self.wanted.push((guid.clone(), attachment));
+            }
             self.attachments.insert(rowid, guid);
         }
         Ok(())
@@ -393,7 +398,7 @@ impl Run<'_> {
         &mut self,
         guid: &str,
         raw: &RawRow,
-        parsed: Result<Attachment, String>,
+        parsed: &Result<Attachment, String>,
     ) -> Result<(), IngestError> {
         let stored: Option<(bool, i64)> = self
             .tx
@@ -431,7 +436,7 @@ impl Run<'_> {
                     raw.blobs[0],
                     raw.blobs[1]
                 ])?;
-            if let Ok(attachment) = &parsed {
+            if let Ok(attachment) = parsed {
                 let media_kind = match attachment.mime_type() {
                     MediaType::Image(_) => "image",
                     MediaType::Video(_) => "video",
@@ -441,17 +446,13 @@ impl Run<'_> {
                     MediaType::Other(_) => "other",
                     MediaType::Unknown => "unknown",
                 };
-                let detail = match attachment.path() {
-                    Some(_) => "not copied yet",
-                    None => "no path",
-                };
                 // The copy columns are only ours to set the first time.
                 self.tx
                     .prepare_cached(
                         "INSERT INTO attachment (guid, transfer_name, mime_type, media_kind,
                                                  declared_bytes, is_sticker, is_hidden,
                                                  copy_status, missing_detail, last_checked_run_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'missing', ?8, ?9)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'missing', 'not copied yet', ?8)
                          ON CONFLICT (guid) DO UPDATE SET
                              transfer_name = excluded.transfer_name,
                              mime_type = excluded.mime_type,
@@ -468,7 +469,6 @@ impl Run<'_> {
                         attachment.total_bytes,
                         attachment.is_sticker,
                         attachment.hide_attachment != 0,
-                        detail,
                         self.run_id
                     ])?;
             }
