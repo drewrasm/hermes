@@ -100,6 +100,8 @@ struct World {
     dir: tempfile::TempDir,
     apple: Connection,
     archive: Archive,
+    /// Where the fake attachment files are. Never this Mac's own.
+    root: Root,
 }
 
 impl World {
@@ -150,10 +152,14 @@ impl World {
         let folder = dir.path().join("archive");
         fs::create_dir(&folder).unwrap();
         let archive = Archive::open(&folder).unwrap();
+        let messages = dir.path().join("Messages");
+        fs::create_dir_all(messages.join("Attachments")).unwrap();
+        let root = Root::In(messages.to_str().unwrap().to_owned());
         Self {
             dir,
             apple,
             archive,
+            root,
         }
     }
 
@@ -176,6 +182,44 @@ impl World {
                 [chat],
             )
             .unwrap();
+    }
+
+    /// Put a file in the fake Attachments folder.
+    fn file(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.dir.path().join("Messages/Attachments").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// Add an attachment that belongs to no message.
+    fn attachment(&self, guid: &str, path: &str) {
+        self.apple
+            .execute(
+                "INSERT INTO attachment (guid, filename, total_bytes)
+                 VALUES (?1, '~/Library/Messages/Attachments/' || ?2, 5)",
+                [guid, path],
+            )
+            .unwrap();
+    }
+
+    /// Paths of the files in the archive, in its `blobs` folder.
+    fn blobs(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for folder in fs::read_dir(self.archive.folder().join("blobs")).unwrap() {
+            for file in fs::read_dir(folder.unwrap().path()).unwrap() {
+                found.push(file.unwrap().path());
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn status(&self, guid: &str) -> String {
+        self.get(&format!(
+            "SELECT concat_ws(': ', copy_status, missing_detail) FROM attachment
+             WHERE guid = '{guid}'"
+        ))
     }
 
     fn body(&self, name: &str, body: &str) {
@@ -201,7 +245,14 @@ impl World {
 
     fn try_read(&mut self, mac: &str, as_of: i64) -> Result<Report, IngestError> {
         let path = self.dir.path().join("apple.db");
-        save(&mut self.archive, &path, mac, as_of, &mut |_| {})
+        save(
+            &mut self.archive,
+            &path,
+            mac,
+            as_of,
+            &self.root,
+            &mut |_| {},
+        )
     }
 
     fn read(&mut self, as_of: i64) -> Report {
@@ -294,10 +345,10 @@ fn saves_messages_chats_and_people() {
         world.get::<i64>("SELECT part_index FROM message_attachment"),
         0
     );
-    assert_eq!(report.attachments_missing, 1);
+    assert_eq!(report.attachments_missing["no file at its path"], 1);
     assert_eq!(
         world.all("SELECT copy_status || ': ' || missing_detail FROM attachment"),
-        ["missing: not copied yet"]
+        ["missing: no file at its path"]
     );
 
     // Search finds text and attachment names.
@@ -818,7 +869,14 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
     world.apple("INSERT INTO chat_message_join VALUES (1, 'not a number');");
     let mut kept = Vec::new();
     for _ in 0..2 {
-        let result = run_live(&mut world.archive, &db, "name:a", &folder, &mut |_| {});
+        let result = run_live(
+            &mut world.archive,
+            &db,
+            "name:a",
+            &folder,
+            &world.root,
+            &mut |_| {},
+        );
         let Err(IngestError::AfterSnapshot { path, .. }) = result else {
             panic!("{result:?}");
         };
@@ -831,11 +889,18 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
 
     world.apple("DELETE FROM chat_message_join WHERE message_id = 'not a number';");
     let mut stages = Vec::new();
-    let report = run_live(&mut world.archive, &db, "name:a", &folder, &mut |now| {
-        if stages.last() != Some(&now.stage) {
-            stages.push(now.stage);
-        }
-    })
+    let report = run_live(
+        &mut world.archive,
+        &db,
+        "name:a",
+        &folder,
+        &world.root,
+        &mut |now| {
+            if stages.last() != Some(&now.stage) {
+                stages.push(now.stage);
+            }
+        },
+    )
     .unwrap();
     assert_eq!(report.messages_new, 1);
     assert_eq!(report.leftover_snapshot, None);
@@ -869,6 +934,7 @@ fn a_snapshot_the_user_made_is_kept() {
         &mut world.archive,
         &Input::Snapshot(path.clone()),
         &mac,
+        None,
         |_| {},
     )
     .unwrap();
@@ -890,6 +956,229 @@ fn the_recorded_library_version_is_the_pinned_one() {
     assert!(manifest.contains(&format!(
         "imessage-database = \"={IMESSAGE_DATABASE_VERSION}\""
     )));
+}
+
+#[test]
+fn files_are_copied_once_and_can_be_opened() {
+    let mut world = World::new();
+    world.photo_message();
+    let original = world.file("x/p.heic", "hello");
+    world.file("y/same.JPG", "hello");
+    world.attachment("ATT-SAME", "y/same.JPG");
+    let report = world.read(1000);
+
+    assert_eq!((report.attachments_stored, report.files_copied), (2, 2));
+    assert_eq!(report.bytes_copied, 10);
+    assert!(report.attachments_missing.is_empty() && report.attachments_unreadable.is_empty());
+    // SHA-256 of "hello".
+    let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let blobs = world.blobs();
+    assert_eq!(blobs.len(), 1);
+    assert!(blobs[0].ends_with(format!("blobs/2c/{hash}.heic")));
+    assert_eq!(fs::read(&blobs[0]).unwrap(), b"hello");
+    let mode = |path: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    };
+    assert_eq!(mode(&blobs[0]), 0o600);
+    assert_eq!(mode(blobs[0].parent().unwrap()), 0o700);
+
+    // Our copy doesn't depend on Apple's.
+    fs::write(&original, "HELLO, but changed").unwrap();
+    assert_eq!(fs::read(&blobs[0]).unwrap(), b"hello");
+    fs::remove_file(&original).unwrap();
+    let report = world.read(2000);
+    assert_eq!((report.attachments_stored, report.files_copied), (2, 0));
+    assert_eq!(world.status("ATT-PHOTO"), "stored");
+}
+
+#[test]
+fn missing_files_are_explained_and_retried() {
+    let mut world = World::new();
+    world.attachment("LATER", "later.png");
+    world.attachment("EMPTY", "empty.png");
+    world.file("empty.png", "");
+    world.attachment("FOLDER", "folder");
+    world.file("folder/inside", "x");
+    world.attachment("OUTSIDE", "../../secret.txt");
+    fs::write(world.dir.path().join("secret.txt"), "not an attachment").unwrap();
+    world.apple("INSERT INTO attachment (guid) VALUES ('NOWHERE');");
+    let report = world.read(1000);
+    assert_eq!(world.status("LATER"), "missing: no file at its path");
+    assert_eq!(world.status("EMPTY"), "missing: empty file");
+    assert_eq!(world.status("NOWHERE"), "missing: no path");
+    assert_eq!(world.status("FOLDER"), "unreadable: not a file");
+    assert_eq!(
+        world.status("OUTSIDE"),
+        "unreadable: outside the attachment folder"
+    );
+    assert_eq!(report.attachments_missing.values().sum::<u64>(), 3);
+    assert_eq!(report.attachments_unreadable.values().sum::<u64>(), 2);
+    assert!(world.blobs().is_empty());
+
+    // Downloaded since.
+    world.file("later.png", "12345");
+    let report = world.read(2000);
+    assert_eq!(report.files_copied, 1);
+    assert_eq!(world.status("LATER"), "stored");
+}
+
+#[test]
+fn a_file_copied_while_downloading_is_copied_again() {
+    let mut world = World::new();
+    world.attachment("ATT", "film.mov");
+    world.file("film.mov", "123");
+    world.read(1000);
+    let half = world.blobs();
+    world.file("film.mov", "12345");
+    assert_eq!(world.read(2000).files_copied, 1);
+    let whole = world.blobs();
+    assert_eq!(whole.len(), 1);
+    assert_ne!(half, whole);
+    // One that shrank or went empty isn't better than what we have.
+    world.file("film.mov", "1");
+    assert_eq!(world.read(3000).files_copied, 0);
+    assert_eq!(world.blobs(), whole);
+}
+
+/// The file can change between looking at it and copying it.
+#[test]
+fn a_file_that_shrinks_while_we_copy_does_not_replace_ours() {
+    use imessage_database::tables::table::Table;
+    let mut world = World::new();
+    world.attachment("ATT", "film.mov");
+    let path = world.file("film.mov", "12345");
+    world.read(1000);
+    let before = world.blobs();
+
+    fs::write(&path, "1").unwrap();
+    let attachment = world
+        .apple
+        .query_row("SELECT * FROM attachment", [], Attachment::from_row)
+        .unwrap();
+    let folder = world.archive.folder().to_path_buf();
+    let incoming = folder.join("blobs/incoming");
+    let files = Files {
+        db: &mut world.archive.db,
+        folder: &folder,
+        root: &world.root,
+        run_id: 1,
+        outdated: false,
+    };
+    let stored = files.store(&path, &attachment, Some(5), &incoming, &mut HashMap::new());
+    assert!(matches!(stored, Ok(None)));
+    fs::remove_file(incoming).unwrap();
+    assert_eq!(world.blobs(), before);
+}
+
+#[test]
+fn an_older_snapshot_does_not_replace_a_file() {
+    let mut world = World::new();
+    world.attachment("ATT", "right.png");
+    world.file("right.png", "12345");
+    world.file("wrong.png", "larger, but not it");
+    world.read(2000);
+    let before = world.blobs();
+    world.apple("UPDATE attachment SET filename = '~/Library/Messages/Attachments/wrong.png'");
+    assert_eq!(world.read(1000).files_copied, 0);
+    assert_eq!(world.blobs(), before);
+}
+
+/// It could lead to the Messages folder, which we never write to.
+#[test]
+fn links_in_the_archive_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let mut world = World::new();
+    // SHA-256 of "hello" starts with 2c.
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    let outside = world.dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let blobs = world.archive.folder().join("blobs");
+
+    symlink(&outside, &blobs).unwrap();
+    assert!(matches!(
+        world.try_read("name:a", 1000),
+        Err(IngestError::Files(_))
+    ));
+    fs::remove_file(&blobs).unwrap();
+    fs::create_dir(&blobs).unwrap();
+    symlink(&outside, blobs.join("2c")).unwrap();
+    assert!(matches!(
+        world.try_read("name:a", 2000),
+        Err(IngestError::Files(_))
+    ));
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn files_of_unsent_messages_are_deleted() {
+    let mut world = World::new();
+    world.photo_message();
+    world.file("x/p.heic", "hello");
+    world.read(1000);
+    assert_eq!(world.blobs().len(), 1);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET attributedBody = NULL, text = NULL, date_edited = ?1,
+                                message_summary_info = ?2",
+            params![date(60), edit_summary(2, &[], &[0, 1])],
+        )
+        .unwrap();
+    world.read(2000);
+    assert!(world.blobs().is_empty());
+    assert_eq!(world.get::<i64>("SELECT COUNT(*) FROM file_blob"), 0);
+}
+
+/// Another Mac's rows look the same as ours, and must not match our files.
+#[test]
+fn another_macs_files_are_only_read_where_we_are_told() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "12345");
+    let root = std::mem::replace(&mut world.root, Root::Unknown);
+    let report = world.read(1000);
+    assert_eq!(
+        report.attachments_unreadable["no attachment folder given"],
+        1
+    );
+    world.root = root;
+    assert_eq!(world.read(2000).attachments_stored, 1);
+}
+
+#[test]
+fn trouble_with_the_archive_keeps_the_messages_and_finished_files() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "hi");
+    // SHA-256 of "hello" starts with 2c, and of "world" with 48.
+    world.attachment("ONE", "one.png");
+    world.file("one.png", "hello");
+    world.attachment("TWO", "two.png");
+    world.file("two.png", "world");
+    let blobs = world.archive.folder().join("blobs");
+    fs::create_dir(&blobs).unwrap();
+    fs::write(blobs.join("48"), "in the way").unwrap();
+    let db = world.dir.path().join("apple.db");
+    let snapshots = world.dir.path().canonicalize().unwrap().join("snapshots");
+    let result = run_live(
+        &mut world.archive,
+        &db,
+        "name:a",
+        &snapshots,
+        &world.root,
+        &mut |_| {},
+    );
+    assert!(matches!(result, Err(IngestError::Files(_))), "{result:?}");
+    // It has done its job, and the drive may be full.
+    assert_eq!(fs::read_dir(&snapshots).unwrap().count(), 0);
+    assert_eq!(world.text("1").as_deref(), Some("hi"));
+    assert_eq!(world.status("ONE"), "stored");
+    assert_eq!(world.status("TWO"), "missing: not copied yet");
+
+    fs::remove_file(blobs.join("48")).unwrap();
+    assert_eq!(world.read(4_000_000_000_000).files_copied, 1);
+    assert_eq!(world.status("TWO"), "stored");
 }
 
 /// Not a check, a measurement:

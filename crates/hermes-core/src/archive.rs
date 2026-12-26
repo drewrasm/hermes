@@ -1,4 +1,4 @@
-//! The archive: a folder the user chose, holding the Hermes database and, later,
+//! The archive: a folder the user chose, holding the Hermes database and
 //! the attachment files.
 
 use std::{
@@ -16,6 +16,17 @@ use crate::{
 
 /// Name of the Hermes database in the archive folder.
 pub const DATABASE_NAME: &str = "hermes.db";
+/// Name of the folder in the archive with the attachment files.
+pub(crate) const BLOBS_NAME: &str = "blobs";
+
+/// Where the file with this SHA-256 is kept.
+pub(crate) fn blob_path(folder: &Path, sha256: &str, extension: Option<&str>) -> PathBuf {
+    let path = folder.join(BLOBS_NAME).join(&sha256[..2]).join(sha256);
+    match extension {
+        Some(extension) => path.with_extension(extension),
+        None => path,
+    }
+}
 
 /// An open archive. Only one can be open for writing at a time.
 #[derive(Debug)]
@@ -107,12 +118,12 @@ impl Archive {
         refuse_messages(&folder)?;
 
         let lock = fs::File::open(&folder).map_err(io)?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let locked = match lock.try_lock() {
+            Ok(()) => true,
             Err(fs::TryLockError::WouldBlock) => return Err(ArchiveError::Busy(folder)),
-            // Some network drives can't lock. SQLite still guards the database.
-            Err(fs::TryLockError::Error(_)) => {}
-        }
+            // Some network drives can't.
+            Err(fs::TryLockError::Error(_)) => false,
+        };
 
         let path = folder.join(DATABASE_NAME);
         if !path.try_exists().map_err(io)? {
@@ -137,6 +148,12 @@ impl Archive {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         schema::configure(&db)?;
+        if !locked {
+            lock_database(&db).map_err(|err| match err.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseBusy) => ArchiveError::Busy(folder.clone()),
+                _ => err.into(),
+            })?;
+        }
         schema::migrate(&mut db)?;
         db.set_prepared_statement_cache_capacity(128);
 
@@ -163,9 +180,37 @@ impl Archive {
     }
 }
 
+/// Keep everyone else out of the database until it is closed, which also guards
+/// the attachment files. SQLite has ways to lock where the system can't.
+fn lock_database(db: &Connection) -> rusqlite::Result<()> {
+    db.pragma_update(None, "locking_mode", "exclusive")?;
+    // It only takes the lock with the next transaction.
+    db.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_database_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_NAME);
+        let (first, second) = (
+            Connection::open(&path).unwrap(),
+            Connection::open(&path).unwrap(),
+        );
+        second.pragma_update(None, "busy_timeout", 0).unwrap();
+        lock_database(&first).unwrap();
+        first.execute_batch("CREATE TABLE t (x)").unwrap();
+        let err = lock_database(&second).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        drop(first);
+        lock_database(&second).unwrap();
+    }
 
     #[test]
     fn creates_a_private_archive_and_opens_it_again() {

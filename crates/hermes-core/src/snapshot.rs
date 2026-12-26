@@ -398,7 +398,7 @@ fn remove_if_dead(entry: &fs::DirEntry) -> io::Result<()> {
     Ok(())
 }
 
-fn available_space(folder: &Path) -> rustix::io::Result<u64> {
+pub(crate) fn available_space(folder: &Path) -> rustix::io::Result<u64> {
     let stats = rustix::fs::statvfs(folder)?;
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
