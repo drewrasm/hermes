@@ -39,7 +39,7 @@ pub(super) enum Root {
 }
 
 /// What we found out about one attachment.
-enum Outcome {
+pub(super) enum Outcome {
     Stored {
         sha256: String,
         extension: Option<String>,
@@ -51,7 +51,7 @@ enum Outcome {
 
 /// Which side a copy failed on. Trouble with one attachment is noted, trouble
 /// with the archive stops the run.
-enum CopyError {
+pub(super) enum CopyError {
     Source(io::Error),
     Archive(IngestError),
 }
@@ -61,6 +61,8 @@ pub(super) struct Files<'a> {
     pub folder: &'a Path,
     pub root: &'a Root,
     pub run_id: i64,
+    /// The archive has a newer look at this source.
+    pub outdated: bool,
 }
 
 impl Files<'_> {
@@ -108,10 +110,15 @@ impl Files<'_> {
                 continue;
             };
             let outcome = match self.find(attachment, declared) {
-                // One that has grown was still downloading when we copied it.
-                Ok((_, size)) if stored.is_some_and(|stored| size <= stored) => continue,
-                Ok((path, _)) => match self.store(&path, attachment, incoming, &mut recent) {
-                    Ok(outcome) => outcome,
+                // An older row may name a different file. Otherwise, one that has
+                // grown was still downloading when we copied it.
+                Ok((_, size)) if stored.is_some_and(|stored| self.outdated || size <= stored) => {
+                    continue;
+                }
+                Ok((path, _)) => match self.store(&path, attachment, stored, incoming, &mut recent)
+                {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => continue,
                     Err(CopyError::Source(err)) => Outcome::Unreadable(err.kind().to_string()),
                     Err(CopyError::Archive(err)) => return Err(err),
                 },
@@ -190,20 +197,26 @@ impl Files<'_> {
         Ok((path, found.len()))
     }
 
-    /// Copy one file into place, unless we have its bytes already.
-    fn store(
+    /// Copy one file into place, unless we have its bytes already. Returns
+    /// `None` if it turned out no larger than the copy we have.
+    pub fn store(
         &self,
         path: &Path,
         attachment: &Attachment,
+        stored: Option<u64>,
         incoming: &Path,
         recent: &mut HashMap<String, Option<String>>,
-    ) -> Result<Outcome, CopyError> {
+    ) -> Result<Option<Outcome>, CopyError> {
         let at = |path: &Path| {
             let path = path.to_path_buf();
             |err| CopyError::Archive(IngestError::Io(path, err))
         };
         remove_if_there(incoming).map_err(at(incoming))?;
         let (sha256, size) = copy_and_hash(path, incoming)?;
+        // It may have changed since we looked.
+        if stored.is_some_and(|stored| size <= stored) {
+            return Ok(None);
+        }
 
         // The same bytes are kept once, under the first extension seen.
         let recorded = || {
@@ -226,11 +239,11 @@ impl Files<'_> {
             fs::rename(incoming, &target).map_err(at(&target))?;
         }
         recent.insert(sha256.clone(), extension.clone());
-        Ok(Outcome::Stored {
+        Ok(Some(Outcome::Stored {
             sha256,
             extension,
             size,
-        })
+        }))
     }
 
     /// Save what we found out about a batch of attachments.
@@ -292,7 +305,8 @@ impl Files<'_> {
             .collect::<Result<Vec<(String, Option<String>)>, _>>()?;
         for (sha256, extension) in unused {
             let path = archive::blob_path(self.folder, &sha256, extension.as_deref());
-            if remove_if_there(&path).is_ok() {
+            let linked = path.parent().is_some_and(Path::is_symlink);
+            if !linked && remove_if_there(&path).is_ok() {
                 self.db
                     .execute("DELETE FROM file_blob WHERE sha256 = ?1", [sha256])?;
             }
@@ -320,12 +334,15 @@ fn extension(attachment: &Attachment) -> Option<String> {
 /// Copy a file to `to`, which must not exist, and return its SHA-256 and size.
 fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
     let archive = |err| CopyError::Archive(IngestError::Io(to.to_path_buf(), err));
-    let mut source = fs::File::open(from).map_err(CopyError::Source)?;
+    let source = fs::File::open(from).map_err(CopyError::Source)?;
     if clone(&source, to) {
         fs::set_permissions(to, fs::Permissions::from_mode(0o600)).map_err(archive)?;
         // Hash the clone, which can't change under us like the original.
         let mut copy = fs::File::open(to).map_err(archive)?;
-        let hashed = pump(&mut copy, None, to)?;
+        let hashed = pump(&mut copy, None, to).map_err(|err| match err {
+            CopyError::Source(err) => archive(err),
+            err => err,
+        })?;
         rustix::fs::fsync(&copy).map_err(|err| archive(err.into()))?;
         return Ok(hashed);
     }
@@ -345,14 +362,16 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
         .mode(0o600)
         .open(to)
         .map_err(archive)?;
-    let hashed = pump(&mut source, Some(&mut copy), to)?;
+    // No more than we checked there is space for. If the file is growing, the
+    // next run copies it again.
+    let hashed = pump(&mut source.take(size), Some(&mut copy), to)?;
     rustix::fs::fsync(&copy).map_err(|err| archive(err.into()))?;
     Ok(hashed)
 }
 
 /// Read `from` to the end, hashing it and copying it to `into`, if given.
 fn pump(
-    from: &mut fs::File,
+    from: &mut impl Read,
     mut into: Option<&mut fs::File>,
     into_path: &Path,
 ) -> Result<(String, u64), CopyError> {
@@ -390,13 +409,19 @@ fn clone(_: &fs::File, _: &Path) -> bool {
     false
 }
 
+/// Make a folder in the archive, or check that it is one. A link in its place
+/// could lead anywhere, even to the Messages folder.
 fn make_folder(folder: &Path) -> Result<(), IngestError> {
-    match fs::DirBuilder::new().mode(0o700).create(folder) {
-        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
-            Err(IngestError::Io(folder.to_path_buf(), err))
+    let made = match fs::DirBuilder::new().mode(0o700).create(folder) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            match fs::symlink_metadata(folder) {
+                Ok(found) if !found.is_dir() => Err(io::ErrorKind::NotADirectory.into()),
+                found => found.map(|_| ()),
+            }
         }
-        _ => Ok(()),
-    }
+        made => made,
+    };
+    made.map_err(|err| IngestError::Io(folder.to_path_buf(), err))
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {

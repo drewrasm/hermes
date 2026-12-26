@@ -409,6 +409,7 @@ fn save(
         folder: &archive_folder,
         root,
         run_id,
+        outdated: report.outdated,
     };
     let copied = files
         .copy(&wanted, &mut report, on_progress)

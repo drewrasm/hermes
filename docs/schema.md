@@ -212,14 +212,15 @@ checks this. In WAL mode the old pages also stay in the `-wal` file until a chec
 | Status | Meaning |
 |---|---|
 | `stored` | We have the file |
-| `missing` | No path, nothing there, or an empty file: in iCloud, expired, or never downloaded |
+| `missing` | No path, nothing there, or an empty file that shouldn't be: in iCloud, expired, or never downloaded |
 | `unreadable` | It's there but reading failed, or it's from another Mac and we weren't told where its files are |
 
 - One that doesn't parse has only its raw row. `v_attachment_problem` lists it as `unparsed`, since
   its file was never copied.
 - Each sync retries `missing` and `unreadable`, so downloading from iCloud heals the row. Verify must not say
   "safe to free up" while `v_attachment_problem` has rows (#28).
-- A `stored` file whose original has since grown is copied again: it was still downloading.
+- A `stored` file whose original has since grown is copied again: it was still downloading. An older snapshot never
+  replaces one.
 - `message_attachment.part_index` says which bubble. Match on the file-transfer guid: the crate
   says Apple's join order isn't reliable.
 - Very old databases have no attachment guid. Those get

@@ -1041,6 +1041,76 @@ fn a_file_copied_while_downloading_is_copied_again() {
     assert_eq!(world.blobs(), whole);
 }
 
+/// The file can change between looking at it and copying it.
+#[test]
+fn a_file_that_shrinks_while_we_copy_does_not_replace_ours() {
+    use imessage_database::tables::table::Table;
+    let mut world = World::new();
+    world.attachment("ATT", "film.mov");
+    let path = world.file("film.mov", "12345");
+    world.read(1000);
+    let before = world.blobs();
+
+    fs::write(&path, "1").unwrap();
+    let attachment = world
+        .apple
+        .query_row("SELECT * FROM attachment", [], Attachment::from_row)
+        .unwrap();
+    let folder = world.archive.folder().to_path_buf();
+    let incoming = folder.join("blobs/incoming");
+    let files = Files {
+        db: &mut world.archive.db,
+        folder: &folder,
+        root: &world.root,
+        run_id: 1,
+        outdated: false,
+    };
+    let stored = files.store(&path, &attachment, Some(5), &incoming, &mut HashMap::new());
+    assert!(matches!(stored, Ok(None)));
+    fs::remove_file(incoming).unwrap();
+    assert_eq!(world.blobs(), before);
+}
+
+#[test]
+fn an_older_snapshot_does_not_replace_a_file() {
+    let mut world = World::new();
+    world.attachment("ATT", "right.png");
+    world.file("right.png", "12345");
+    world.file("wrong.png", "larger, but not it");
+    world.read(2000);
+    let before = world.blobs();
+    world.apple("UPDATE attachment SET filename = '~/Library/Messages/Attachments/wrong.png'");
+    assert_eq!(world.read(1000).files_copied, 0);
+    assert_eq!(world.blobs(), before);
+}
+
+/// It could lead to the Messages folder, which we never write to.
+#[test]
+fn links_in_the_archive_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let mut world = World::new();
+    // SHA-256 of "hello" starts with 2c.
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    let outside = world.dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let blobs = world.archive.folder().join("blobs");
+
+    symlink(&outside, &blobs).unwrap();
+    assert!(matches!(
+        world.try_read("name:a", 1000),
+        Err(IngestError::Files(_))
+    ));
+    fs::remove_file(&blobs).unwrap();
+    fs::create_dir(&blobs).unwrap();
+    symlink(&outside, blobs.join("2c")).unwrap();
+    assert!(matches!(
+        world.try_read("name:a", 2000),
+        Err(IngestError::Files(_))
+    ));
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
 #[test]
 fn files_of_unsent_messages_are_deleted() {
     let mut world = World::new();
