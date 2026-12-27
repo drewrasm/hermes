@@ -6,6 +6,7 @@
 mod conversations;
 mod files;
 mod messages;
+mod runs;
 
 use std::path::{Path, PathBuf};
 
@@ -14,11 +15,12 @@ use imessage_database::rusqlite::{self, Connection, Transaction};
 use crate::archive::{self, ArchiveError};
 
 pub use conversations::{Conversation, Kind, Preview, PreviewContent, Section, Sender};
-pub use files::{File, FileKind, FileState};
+pub use files::{File, FileKind, FileState, StickerSource};
 pub use messages::{
-    Link, Message, MessageKind, Page, Part, PartKind, Place, Quote, Reaction, ReactionKind,
-    ReplyTo, Revision, Start, start_of_day,
+    Event, Link, Message, MessageKind, Page, Part, PartKind, Place, PlacedSticker, Quote, Reaction,
+    ReactionKind, ReplyTo, Revision, Start, start_of_day,
 };
+pub use runs::{Mention, Run, Words};
 
 /// An archive opened to show what is in it. Several can be open at once, also
 /// while another Hermes writes: each call sees the last finished save.

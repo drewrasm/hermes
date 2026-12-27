@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use imessage_database::{
+    message_types::sticker::StickerSource,
     rusqlite::{self, Connection, OptionalExtension, Row, Transaction, params},
     tables::{
         attachment::{Attachment, MediaType},
@@ -24,7 +25,9 @@ use crate::contacts::Book;
 
 /// Bumped when the crate or our mapping changes how a row is parsed, so rows
 /// saved by an older version are parsed again.
-const PARSE_VERSION: i64 = 1;
+///
+/// 2: events, effects, spans, stickers, failed messages (#50).
+const PARSE_VERSION: i64 = 2;
 
 /// Messages between progress reports.
 const PROGRESS_EVERY: usize = 250;
@@ -424,20 +427,37 @@ impl Run<'_> {
                     MediaType::Other(_) => "other",
                     MediaType::Unknown => "unknown",
                 };
+                let description = attachment.emoji_description.as_ref();
+                let description = description.filter(|text| !text.trim().is_empty());
+                let (sticker_source, sticker_app) = match attachment.get_sticker_source(self.src) {
+                    None => (None, None),
+                    Some(StickerSource::Genmoji) => (Some("genmoji"), None),
+                    Some(StickerSource::Memoji) => (Some("memoji"), None),
+                    Some(StickerSource::UserGenerated) => (Some("photo"), None),
+                    Some(StickerSource::App(id)) => {
+                        let name = attachment.get_sticker_source_application_name(self.src);
+                        (Some("app"), Some(name.unwrap_or(id)))
+                    }
+                };
                 // The copy columns are only ours to set the first time.
                 self.tx
                     .prepare_cached(
                         "INSERT INTO attachment (guid, transfer_name, mime_type, media_kind,
                                                  declared_bytes, is_sticker, is_hidden,
+                                                 description, sticker_source, sticker_app,
                                                  copy_status, missing_detail, last_checked_run_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'missing', 'not copied yet', ?8)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                                 'missing', 'not copied yet', ?11)
                          ON CONFLICT (guid) DO UPDATE SET
                              transfer_name = excluded.transfer_name,
                              mime_type = excluded.mime_type,
                              media_kind = excluded.media_kind,
                              declared_bytes = excluded.declared_bytes,
                              is_sticker = excluded.is_sticker,
-                             is_hidden = excluded.is_hidden",
+                             is_hidden = excluded.is_hidden,
+                             description = excluded.description,
+                             sticker_source = excluded.sticker_source,
+                             sticker_app = excluded.sticker_app",
                     )?
                     .execute(params![
                         guid,
@@ -447,6 +467,9 @@ impl Run<'_> {
                         attachment.total_bytes,
                         attachment.is_sticker,
                         attachment.hide_attachment != 0,
+                        description,
+                        sticker_source,
+                        sticker_app,
                         self.run_id
                     ])?;
             }
@@ -467,6 +490,8 @@ impl Run<'_> {
         }
         for sql in [
             "UPDATE reaction SET attachment_id = NULL
+             WHERE attachment_id = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
+            "UPDATE message_span SET attachment_id = NULL
              WHERE attachment_id = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
             "DELETE FROM message_attachment
              WHERE attachment_id = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
@@ -538,7 +563,7 @@ impl Run<'_> {
         recoverable: bool,
     ) -> Result<(), IngestError> {
         self.report.messages_seen += 1;
-        let (guid, handle, other_handle, raw) = self
+        let (guid, handle, other_handle, has_error, raw) = self
             .src
             .prepare_cached("SELECT * FROM message WHERE ROWID = ?1")?
             .query_row([rowid], |row| {
@@ -546,6 +571,8 @@ impl Run<'_> {
                     row.get::<_, Option<String>>("guid").ok().flatten(),
                     row.get::<_, Option<i64>>("handle_id").unwrap_or(None),
                     row.get::<_, Option<i64>>("other_handle").unwrap_or(None),
+                    // The crate doesn't read this one.
+                    matches!(row.get::<_, Option<i64>>("error"), Ok(Some(error)) if error != 0),
                     shape::MESSAGE.read(row)?,
                 ))
             })?;
@@ -554,17 +581,20 @@ impl Run<'_> {
             return Ok(());
         };
         let stored = stored_message(self.tx, &guid)?;
-        let unchanged = stored.as_ref().is_some_and(|stored| {
-            stored.json == raw.json
-                && stored.blobs[..] == raw.blobs[..]
-                && stored.parse_version == PARSE_VERSION
-        });
-        // Only the parsed message says which bubble an attachment is in.
-        let healed = !self.healed.is_empty()
-            && attachments
-                .iter()
-                .filter_map(|rowid| self.attachments.get(rowid))
-                .any(|guid| self.healed.contains(guid));
+        let same_row = stored
+            .as_ref()
+            .is_some_and(|stored| stored.json == raw.json && stored.blobs[..] == raw.blobs[..]);
+        let unchanged = same_row
+            && stored
+                .as_ref()
+                .is_some_and(|stored| stored.parse_version == PARSE_VERSION);
+        // Only the parsed message says which bubble an attachment is in, so parse
+        // it again for one that we can read now, or that wasn't there before.
+        let mut healed = false;
+        for attachment in attachments.iter().filter_map(|id| self.attachments.get(id)) {
+            healed =
+                healed || self.healed.contains(attachment) || !self.is_linked(&guid, attachment)?;
+        }
 
         let mut written = None;
         // Which bubble each attachment is in. We need that from every device, as
@@ -612,7 +642,7 @@ impl Run<'_> {
                 _ => {
                     if stored.is_none() {
                         self.report.messages_new += 1;
-                    } else if !unchanged {
+                    } else if !same_row {
                         self.report.messages_changed += 1;
                     }
                     let handles = [handle, other_handle]
@@ -641,13 +671,22 @@ impl Run<'_> {
         }
         let was_written = written.is_some();
         if let Some((Ok(parsed), handle)) = &written {
-            self.write_model(&guid, parsed, *handle)?;
+            self.write_model(&guid, parsed, *handle, has_error)?;
         }
         new_links += self.link_attachments(&guid, attachments, &part_of, was_written)?;
         if was_written || new_links > 0 {
             self.link_model(&guid)?;
         }
         Ok(())
+    }
+
+    fn is_linked(&self, message: &str, attachment: &str) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM message_attachment_raw
+                                WHERE message_guid = ?1 AND attachment_guid = ?2)",
+            )?
+            .query_row([message, attachment], |r| r.get(0))
     }
 
     fn write_raw(
@@ -694,10 +733,11 @@ impl Run<'_> {
         guid: &str,
         parsed: &Parsed,
         handle: Option<i64>,
+        has_error: bool,
     ) -> rusqlite::Result<()> {
         match &parsed.content {
             Content::Reaction(reaction) => self.write_reaction(guid, parsed, reaction, handle),
-            Content::Message(body) => self.write_message(guid, parsed, body, handle),
+            Content::Message(body) => self.write_message(guid, parsed, body, handle, has_error),
         }
     }
 
@@ -711,8 +751,8 @@ impl Run<'_> {
         self.tx
             .prepare_cached(
                 "INSERT INTO reaction (guid, target_guid, target_part, handle_id, is_from_me, kind,
-                                       emoji, is_removal, reacted_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                       emoji, is_removal, reacted_at_ms, is_placed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (guid) DO UPDATE SET
                      target_guid = excluded.target_guid,
                      target_part = excluded.target_part,
@@ -721,7 +761,8 @@ impl Run<'_> {
                      kind = excluded.kind,
                      emoji = excluded.emoji,
                      is_removal = excluded.is_removal,
-                     reacted_at_ms = excluded.reacted_at_ms",
+                     reacted_at_ms = excluded.reacted_at_ms,
+                     is_placed = excluded.is_placed",
             )?
             .execute(params![
                 guid,
@@ -732,7 +773,8 @@ impl Run<'_> {
                 reaction.kind,
                 reaction.emoji,
                 reaction.is_removal,
-                parsed.sent_at_ms
+                parsed.sent_at_ms,
+                reaction.is_placed
             ])?;
         Ok(())
     }
@@ -743,14 +785,16 @@ impl Run<'_> {
         parsed: &Parsed,
         body: &Body,
         handle: Option<i64>,
+        has_error: bool,
     ) -> rusqlite::Result<()> {
         let id: i64 = self
             .tx
             .prepare_cached(
                 "INSERT INTO message (guid, handle_id, is_from_me, service, sent_at_ms,
                                       delivered_at_ms, read_at_ms, edited_at_ms, kind, text,
-                                      subject, reply_to_guid, reply_to_part, is_edited, is_unsent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                                      subject, reply_to_guid, reply_to_part, is_edited, is_unsent,
+                                      effect, is_failed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT (guid) DO UPDATE SET
                      handle_id = excluded.handle_id,
                      is_from_me = excluded.is_from_me,
@@ -765,7 +809,9 @@ impl Run<'_> {
                      reply_to_guid = excluded.reply_to_guid,
                      reply_to_part = excluded.reply_to_part,
                      is_edited = excluded.is_edited,
-                     is_unsent = excluded.is_unsent
+                     is_unsent = excluded.is_unsent,
+                     effect = excluded.effect,
+                     is_failed = excluded.is_failed
                  RETURNING message_id",
             )?
             .query_row(
@@ -784,14 +830,17 @@ impl Run<'_> {
                     body.reply_to_guid,
                     body.reply_to_part,
                     body.is_edited,
-                    body.is_unsent
+                    body.is_unsent,
+                    body.effect,
+                    has_error && parsed.is_from_me
                 ],
                 |r| r.get(0),
             )?;
-        // Revisions go with their parts.
+        // Revisions and spans go with their parts.
         for sql in [
             "DELETE FROM message_part WHERE message_id = ?1",
             "DELETE FROM message_link WHERE message_id = ?1",
+            "DELETE FROM message_event WHERE message_id = ?1",
         ] {
             self.tx.prepare_cached(sql)?.execute([id])?;
         }
@@ -811,6 +860,36 @@ impl Run<'_> {
                         revision.text
                     ])?;
             }
+            for (seq, span) in part.spans.iter().enumerate() {
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO message_span VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                             (SELECT attachment_id FROM attachment WHERE guid = ?8))",
+                    )?
+                    .execute(params![
+                        id,
+                        index,
+                        seq as i64,
+                        span.start as i64,
+                        span.end as i64,
+                        span.kind,
+                        span.value,
+                        span.attachment_guid
+                    ])?;
+            }
+        }
+        if let Some(event) = &body.event {
+            // The crate, too, takes 0 for the owner of the database.
+            let about = event.about.filter(|rowid| *rowid != 0);
+            self.tx
+                .prepare_cached("INSERT INTO message_event VALUES (?1, ?2, ?3, ?4, ?5)")?
+                .execute(params![
+                    id,
+                    event.kind,
+                    about.and_then(|rowid| self.handles.get(&rowid)),
+                    event.about == Some(0),
+                    event.name
+                ])?;
         }
         for (position, link) in body.links.iter().enumerate() {
             self.tx

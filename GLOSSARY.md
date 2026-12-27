@@ -48,6 +48,10 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Tapback**: a reaction (heart, thumbs up, emoji, sticker) on a message or one part of it.
 - **Multi-part message / component**: one message bubble group made of several parts (text, attachments, stickers). Replies and tapbacks can target a specific part.
 - **Expressive / effect**: bubble or screen effects (slam, confetti).
+- **Event**: something that happened in a conversation, such as someone leaving. The crate calls it an announcement.
+- **Span**: a stretch of a bubble's text that is bold, a link, a mention and so on, or a custom emoji in it. The read API turns them into **runs**: pieces that each look the same.
+- **Genmoji / custom emoji**: an image that sits in a line of text like an emoji. Apple keeps it as a sticker attachment, often with a description.
+- **Placed sticker**: one put on a bubble, not used as a reaction.
 - **Service**: how a message was sent: iMessage, SMS, MMS, RCS or Satellite.
 
 ### Libraries
@@ -84,13 +88,24 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 
 Newest first. Each one says what we chose, why, and what we rejected.
 
+### 2026-12-27: Events, effects and text styles (#50)
+
+Checked on one Mac. Details: `docs/schema.md` > Messages.
+
+- **Each group event is a row that says what happened, to whom, and the new name.** Who did it is the message's sender. **Why**: the app can build any sentence from it. **Rejected**: columns on `message`, empty for almost every row. **Limit**: when someone adds or removes *you*, it shows your own phone number or email, unless Apple marks it as you.
+- **Styles, animations, links and mentions are stretches of a bubble's text**, and a Genmoji is a place in it. The saved text stays plain, so search doesn't change. The read API hands the app ready pieces. **Rejected**: saving what Apple detects, such as flights and tracking numbers (nothing shows them; they stay in the raw rows).
+- **An effect is saved by name**, or by Apple's own id if we don't know it. Happy Birthday is `balloons`, as in the crate. Whether to replay it is still #16.
+- **A sticker placed on a bubble is not a reaction.** People can place several, and changing a reaction leaves them. **Rejected**: saving a sticker's look, such as shiny (it's only inside the image file).
+- **A message is "not delivered" if it's yours and Apple has an error for it.** Apple's "delivered" can't tell: many messages that were sent never get it. A reaction that failed isn't marked.
+- **Scheduled messages wait until one turns up.** Apple's fields for them are in the raw rows.
+- **The next ingest fills this in** for messages still in Messages. Ones that have left it wait for a re-parse, also if an older iPhone backup still has them (an older copy never replaces a newer one), except failed messages and placed stickers, which the migration can tell from the raw row.
+
 ### 2026-12-27: Messages in a conversation (#49)
 
 - **Deleted messages stay where they were.** Those in Apple's Recently Deleted are marked; once they are gone from there, the mark goes too. **Why**: a message that left a device may only have moved to iCloud. **Rejected**: marking all of them; hiding them.
-- **What we can't show yet keeps its place**, as an event or an unknown message. **Why**: nothing disappears silently. **Rejected**: leaving them out until #50 and #54.
+- **What we can't show yet keeps its place**, as an unknown message. **Why**: nothing disappears silently. **Rejected**: leaving them out until #54.
 - **Messages in no chat have their own list.** **Rejected**: guessing the conversation from the sender (a group message could end up in a private chat).
-- **Of each person's reactions to a bubble, the last one counts**, and every sticker stays until a sticker is removed. **Why**: Apple keeps one row per person and replaces it; we keep the replaced ones. **Limit**: we don't save whether a sticker was placed on the bubble or used as a reaction, so changing a sticker reaction can show both, and removing one can hide a placed sticker.
-- **Failed and scheduled messages come with #50**, which changes the same part of ingest. Until then a failed message looks like a sent one. Apple's "delivered" can't tell them apart: many messages that were sent never get it.
+- **Of each person's reactions to a bubble, the last one counts.** **Why**: Apple keeps one row per person and replaces it; we keep the replaced ones. Placed stickers are apart (#50).
 - **A message shows in one conversation**, also if Apple links it to chats in several: the one ingest chose. **Why**: none were found on the one Mac checked. **Later**: show it in each, if they turn up.
 - **Pages start from a message or a date**, not a page number. **Why**: a sync can add older messages while the app is open.
 

@@ -22,8 +22,8 @@ So we do keep a copy of Apple's rows, but the app never depends on their shape.
 participant ◀─ handle ◀─ chat_participant ─▶ chat ─▶ conversation      chat ─ chat_raw
                                               ▲ └─ chat_link
 message ─▶ chat, handle                       │                        message ─ message_raw
-  ├─ message_part ─ message_revision          │                        reaction ─ message_raw
-  ├─ message_link                             │                        attachment ─ attachment_raw
+  ├─ message_part ─ message_revision, _span   │                        reaction ─ message_raw
+  ├─ message_link, message_event              │                        attachment ─ attachment_raw
   ├─ message_attachment ─▶ attachment ─▶ file_blob
   └─ message_fts                    ▲
 reaction ─▶ chat, handle, (sticker) ┘        ingest_run ─▶ source
@@ -208,12 +208,19 @@ with that person, by the crate's rule that the same people are the same conversa
 
 ## Messages
 
-- `message` has only what the app shows and queries. Group renames, app cards and effects are
-  still in `message_raw`; #12–#17 decide which of them become columns.
+- `message` has only what the app shows and queries. App cards are still in `message_raw` (#54).
+- `message.effect` is a name such as `slam`, or Apple's own id for one we don't know.
+  `is_failed` is Apple's `error`, for our own messages only.
+- `message_event` says what happened, for a message of kind `announcement`. Every one has a row once
+  ingest has read it with `parse_version` 2.
 - `message_part` is one bubble. Replies, reactions and attachments point at one.
 - `message_revision` is Apple's own edit history for a bubble.
+- `message_span` is a stretch of a bubble's text that isn't plain, or a custom emoji in it. Positions
+  count Unicode characters, not bytes or UTF-16 units. `message_part.text` leaves out the character
+  Apple puts where an emoji goes, so an emoji has a place but no length.
 - `message_link` holds URLs from previews and text.
 - `reaction` keeps every add and remove. Working out what a message shows now is the read API's job.
+  `is_placed` marks stickers put on a bubble, which are not reactions.
   Votes and other messages that point at a message are `kind = 'other'` in `message`.
 
 ### How changes land
@@ -236,7 +243,7 @@ device may keep only some messages locally, so don't show `gone` as "deleted".
 
 ### Unsent content is removed
 
-If we saved a message before it was unsent, ingest removes its text, revisions, links, search row
+If we saved a message before it was unsent, ingest removes its text, revisions, spans, effect, links, search row
 and attachments (including their raw rows and links), and overwrites the raw row. Apple only allows this for about two minutes, so it
 will be rare.
 

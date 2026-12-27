@@ -11,8 +11,9 @@ use hermes_core::{
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     iphone::{self, BackupError, BackupInfo, Unlocked},
     read::{
-        self, Conversation, File, FileKind, FileState, Kind, Message, MessageKind, Page, Part,
-        PartKind, Place, PreviewContent, ReactionKind, Reader, Section, Sender, Start,
+        self, Conversation, Event, File, FileKind, FileState, Kind, Message, MessageKind, Page,
+        Part, PartKind, Person, Place, PreviewContent, ReactionKind, Reader, Run, Section, Sender,
+        Start, StickerSource, Words,
     },
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
@@ -352,9 +353,23 @@ fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
     if m.is_recently_deleted {
         write!(out, " [recently deleted in Messages]")?;
     }
+    if m.is_failed {
+        write!(out, " [not delivered]")?;
+    }
+    if let Some(effect) = &m.effect {
+        write!(out, " [sent with {}]", printable(effect).replace('_', " "))?;
+    }
     match m.kind {
         MessageKind::Message => writeln!(out)?,
-        MessageKind::Event => return writeln!(out, ": [an event Hermes can't show yet]"),
+        MessageKind::Event => {
+            let what = m.event.as_ref().map(describe_event);
+            let what = what.as_deref();
+            writeln!(out, " {}", what.unwrap_or("did something in the chat"))?;
+            for file in m.other_files.iter().filter(|file| !file.is_hidden) {
+                writeln!(out, "{:28}{}", "", printable(&describe_file(file)))?;
+            }
+            return Ok(());
+        }
         MessageKind::Unknown => return writeln!(out, ": [something Hermes can't show yet]"),
     }
     let mut line = |text: &str| writeln!(out, "{:28}{}", "", printable(text));
@@ -374,7 +389,9 @@ fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
     for part in &m.parts {
         // The address is printed with its title below.
         let is_address = |text: &String| m.links.iter().any(|link| link.url == text.trim());
-        print_part(&mut line, part, !part.text.as_ref().is_some_and(is_address))?;
+        let has_emoji = part.runs.iter().any(|run| matches!(run, Run::Emoji(_)));
+        let with_text = has_emoji || !part.text.as_ref().is_some_and(is_address);
+        print_part(&mut line, part, with_text)?;
     }
     let mut others = m
         .other_files
@@ -403,9 +420,21 @@ fn print_part(
     for file in part.files.iter().filter(|file| !file.is_hidden) {
         line(&describe_file(file))?;
     }
-    let text = part.text.iter().filter(|_| with_text);
-    for text in text.flat_map(|text| text.lines()) {
-        line(text)?;
+    if with_text {
+        let text = match &part.runs[..] {
+            [] => part.text.clone().unwrap_or_default(),
+            runs => runs.iter().map(describe_run).collect(),
+        };
+        for text in text.lines() {
+            line(text)?;
+        }
+    }
+    for run in &part.runs {
+        if let Run::Text(words) = run
+            && let Some(look) = describe_look(words)
+        {
+            line(&format!("  \"{}\": {look}", words.text.trim()))?;
+        }
     }
     match part.kind {
         PartKind::Text | PartKind::File | PartKind::Link => {}
@@ -425,15 +454,78 @@ fn print_part(
             ReactionKind::Emphasized => "emphasized this",
             ReactionKind::Questioned => "questioned this",
             ReactionKind::Emoji(emoji) => emoji.as_deref().unwrap_or("reacted with an emoji"),
-            ReactionKind::Sticker(_) => "put a sticker on this",
+            ReactionKind::Sticker(_) => "reacted with a sticker",
         };
         line(&format!("  {} {what}", name(&reaction.sender)))?;
+    }
+    for sticker in &part.stickers {
+        let sender = name(&sticker.sender);
+        let file = sticker.file.as_ref().map(describe_file);
+        let file = file.as_deref().unwrap_or("[Sticker]");
+        line(&format!("  {sender} placed {file}"))?;
     }
     match part.reply_count {
         0 => Ok(()),
         1 => line("  1 reply"),
         count => line(&format!("  {count} replies")),
     }
+}
+
+fn describe_event(event: &Event) -> String {
+    match event {
+        Event::Added(who) => format!("added {}", name(who)),
+        Event::Removed(who) => format!("removed {}", name(who)),
+        Event::Left => "left the conversation".into(),
+        Event::Renamed(Some(new)) => format!("named the conversation {}", printable(new)),
+        Event::Renamed(None) => "removed the conversation's name".into(),
+        Event::PhotoChanged => "changed the group photo".into(),
+        Event::PhotoRemoved => "removed the group photo".into(),
+        Event::BackgroundChanged => "changed the chat background".into(),
+        Event::BackgroundRemoved => "removed the chat background".into(),
+        Event::NumberChanged => "changed their phone number".into(),
+        Event::AudioKept => "kept an audio message".into(),
+        Event::SharePlay => "used SharePlay".into(),
+        Event::LocationStarted => "started sharing their location".into(),
+        Event::LocationStopped => "stopped sharing their location".into(),
+    }
+}
+
+fn describe_run(run: &Run) -> String {
+    match run {
+        Run::Text(words) => words.text.clone(),
+        Run::Emoji(file) => {
+            let what = file.as_ref().and_then(|file| file.description.as_deref());
+            format!("[{}]", what.unwrap_or("custom emoji"))
+        }
+    }
+}
+
+/// How words look, if they aren't plain.
+fn describe_look(words: &Words) -> Option<String> {
+    let mut look: Vec<String> = [
+        (words.is_bold, "bold"),
+        (words.is_italic, "italic"),
+        (words.is_underlined, "underlined"),
+        (words.is_struck, "crossed out"),
+    ]
+    .into_iter()
+    .filter(|(is_so, _)| *is_so)
+    .map(|(_, name)| name.to_owned())
+    .collect();
+    look.extend(
+        words
+            .animation
+            .iter()
+            .map(|name| format!("animated ({name})")),
+    );
+    look.extend(words.mention.iter().map(|mention| {
+        let person = mention.person.as_ref().map(Person::label);
+        format!("mentions {}", person.unwrap_or(&mention.address))
+    }));
+    // Most links are their own address.
+    let link = words.link.iter().filter(|link| **link != words.text);
+    look.extend(link.map(|link| format!("links to {link}")));
+    (!look.is_empty()).then(|| look.join(", "))
 }
 
 fn describe_file(file: &File) -> String {
@@ -445,7 +537,15 @@ fn describe_file(file: &File) -> String {
         FileKind::Sticker => "Sticker",
         FileKind::Other => "File",
     };
-    let name = file.name.as_deref().unwrap_or("no name");
+    let name = file.description.as_deref().or(file.name.as_deref());
+    let mut name = name.unwrap_or("no name").to_owned();
+    match &file.sticker_source {
+        Some(StickerSource::Genmoji) => name.push_str(" (Genmoji)"),
+        Some(StickerSource::Memoji) => name.push_str(" (Memoji)"),
+        Some(StickerSource::Photo) => name.push_str(" (from a photo)"),
+        Some(StickerSource::App(app)) => name.push_str(&format!(" ({app})")),
+        None => {}
+    }
     let (what, why) = match &file.state {
         FileState::Stored { size, .. } => {
             return format!("[{kind}: {name}, {}]", format_file_size(*size));

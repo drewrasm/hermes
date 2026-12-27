@@ -8,9 +8,9 @@ use imessage_database::{
 };
 
 use super::{
-    File, PreviewContent, Reader, Sender,
+    File, PreviewContent, Reader, Run, Sender,
     conversations::{self, People},
-    files,
+    files, runs,
 };
 use crate::archive::ArchiveError;
 
@@ -49,6 +49,9 @@ pub struct Message {
     pub id: i64,
     pub guid: String,
     pub kind: MessageKind,
+    /// What happened, if `kind` is `Event`. `None` in an archive that hasn't seen
+    /// the message since Hermes started saving this.
+    pub event: Option<Event>,
     pub sender: Sender,
     pub sent_at_ms: i64,
     pub delivered_at_ms: Option<i64>,
@@ -57,9 +60,17 @@ pub struct Message {
     /// iMessage, SMS, RCS or another name Apple uses.
     pub service: Option<String>,
     pub subject: Option<String>,
+    /// How it was sent: `slam`, `loud`, `gentle`, `invisible_ink`, `confetti`,
+    /// `echo`, `fireworks`, `balloons`, `heart`, `lasers`, `shooting_star`,
+    /// `sparkles` or `spotlight`. Anything else is Apple's own id for one we don't
+    /// know.
+    pub effect: Option<String>,
+    /// Apple couldn't send it. Only for messages from me.
+    pub is_failed: bool,
     /// The bubbles. Empty unless `kind` is `Message`.
     pub parts: Vec<Part>,
-    /// Files that no bubble names. Empty for events and unknown messages.
+    /// Files that no bubble names, or an event's, such as the new group photo.
+    /// Empty for unknown messages.
     pub other_files: Vec<File>,
     pub links: Vec<Link>,
     pub reply_to: Option<ReplyTo>,
@@ -71,10 +82,31 @@ pub struct Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageKind {
     Message,
-    /// Something that happened, such as someone leaving. What it was is #50.
+    /// Something that happened, such as someone leaving. See [`Message::event`].
     Event,
     /// Something we can't show yet, such as a vote in a poll (#54).
     Unknown,
+}
+
+/// What the sender of an event did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Added(Sender),
+    Removed(Sender),
+    Left,
+    /// Changed the group's name, or with `None` removed it.
+    Renamed(Option<String>),
+    PhotoChanged,
+    PhotoRemoved,
+    BackgroundChanged,
+    BackgroundRemoved,
+    /// Has a new phone number.
+    NumberChanged,
+    /// Kept an audio message that would have expired.
+    AudioKept,
+    SharePlay,
+    LocationStarted,
+    LocationStopped,
 }
 
 /// One bubble.
@@ -83,13 +115,18 @@ pub struct Part {
     pub index: i64,
     pub kind: PartKind,
     pub text: Option<String>,
-    /// Empty for a `File` if we have no record of it, such as expired audio.
+    /// The text in pieces, with how each looks and the custom emoji between them.
+    /// Empty if all of it is plain.
+    pub runs: Vec<Run>,
+    /// Not the custom emoji in `runs`. Empty for a `File` if we have no record of it, such as expired audio.
     pub files: Vec<File>,
     pub is_edited: bool,
     /// What it said before, oldest first.
     pub revisions: Vec<Revision>,
     /// As they are now, oldest first.
     pub reactions: Vec<Reaction>,
+    /// Put on the bubble, oldest first. One used as a reaction is in `reactions`.
+    pub stickers: Vec<PlacedSticker>,
     /// How many messages reply to it.
     pub reply_count: u64,
 }
@@ -117,6 +154,13 @@ pub struct Revision {
 pub struct Reaction {
     pub sender: Sender,
     pub kind: ReactionKind,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedSticker {
+    pub sender: Sender,
+    pub file: Option<File>,
     pub at_ms: i64,
 }
 
@@ -303,7 +347,8 @@ fn load(db: &Connection, folder: &Path, people: &People, id: i64) -> rusqlite::R
                 EXISTS (SELECT 1 FROM message_source s
                         WHERE s.message_guid = m.guid AND s.source_state = 'recoverable')
                 AND NOT EXISTS (SELECT 1 FROM message_source s
-                                WHERE s.message_guid = m.guid AND s.source_state = 'present')
+                                WHERE s.message_guid = m.guid AND s.source_state = 'present'),
+                effect, is_failed
          FROM message m WHERE message_id = ?1",
     )?;
     statement.query_row([id], |row| {
@@ -316,6 +361,7 @@ fn load(db: &Connection, folder: &Path, people: &People, id: i64) -> rusqlite::R
         let mut message = Message {
             id,
             kind,
+            event: None,
             sender: people.sender(row.get(2)?, row.get(3)?),
             sent_at_ms: row.get(4)?,
             delivered_at_ms: row.get(5)?,
@@ -323,6 +369,8 @@ fn load(db: &Connection, folder: &Path, people: &People, id: i64) -> rusqlite::R
             edited_at_ms: row.get(7)?,
             service: row.get(8)?,
             subject: row.get(9)?,
+            effect: row.get(15)?,
+            is_failed: row.get(16)?,
             parts: vec![],
             other_files: vec![],
             links: links(db, id)?,
@@ -338,12 +386,42 @@ fn load(db: &Connection, folder: &Path, people: &People, id: i64) -> rusqlite::R
                     part.kind = PartKind::Link;
                 }
             }
-            add_files(db, folder, &mut message)?;
+            let emoji = runs::add(db, folder, people, &mut message)?;
+            add_files(db, folder, &mut message, &emoji)?;
             add_reactions(db, folder, people, &mut message)?;
             add_reply_counts(db, &mut message)?;
+        } else if kind == MessageKind::Event {
+            message.event = event(db, people, id)?;
+            let files = files::of_message(db, Some(folder), id)?;
+            message.other_files = files.into_iter().map(|(_, file)| file).collect();
         }
         Ok(message)
     })
+}
+
+fn event(db: &Connection, people: &People, message: i64) -> rusqlite::Result<Option<Event>> {
+    db.prepare_cached(
+        "SELECT kind, is_about_me, handle_id, name FROM message_event WHERE message_id = ?1",
+    )?
+    .query_row([message], |row| {
+        let about = || Ok::<_, rusqlite::Error>(people.sender(row.get(1)?, row.get(2)?));
+        Ok(match row.get::<_, String>(0)?.as_str() {
+            "added" => Event::Added(about()?),
+            "removed" => Event::Removed(about()?),
+            "left" => Event::Left,
+            "renamed" => Event::Renamed(row.get(3)?),
+            "photo_changed" => Event::PhotoChanged,
+            "photo_removed" => Event::PhotoRemoved,
+            "background_changed" => Event::BackgroundChanged,
+            "background_removed" => Event::BackgroundRemoved,
+            "number_changed" => Event::NumberChanged,
+            "audio_kept" => Event::AudioKept,
+            "shareplay" => Event::SharePlay,
+            "location_started" => Event::LocationStarted,
+            _ => Event::LocationStopped,
+        })
+    })
+    .optional()
 }
 
 /// The bubbles, with what they said before.
@@ -357,10 +435,12 @@ fn parts(
         index,
         kind,
         text,
+        runs: vec![],
         files: vec![],
         is_edited,
         revisions: vec![],
         reactions: vec![],
+        stickers: vec![],
         reply_count: 0,
     };
     let mut parts = db
@@ -412,9 +492,26 @@ fn at(parts: &mut [Part], index: i64) -> &mut Part {
     &mut parts[found.unwrap_or(0)]
 }
 
-fn add_files(db: &Connection, folder: &Path, message: &mut Message) -> rusqlite::Result<()> {
+/// Give the bubbles their files, except custom emoji, which are in the text.
+/// `emoji` has the ones there, but another device's row for the same emoji may
+/// not be matched to it, and an edit may have removed one. All files that a
+/// bubble of text names are emoji.
+fn add_files(
+    db: &Connection,
+    folder: &Path,
+    message: &mut Message,
+    emoji: &[i64],
+) -> rusqlite::Result<()> {
     for (index, file) in files::of_message(db, Some(folder), message.id)? {
+        if emoji.contains(&file.id) {
+            continue;
+        }
+        let has_emoji = |part: &Part| {
+            let is_emoji = |run: &Run| matches!(run, Run::Emoji(Some(_)));
+            part.is_edited || part.runs.iter().any(is_emoji)
+        };
         match message.parts.iter_mut().find(|p| Some(p.index) == index) {
+            Some(part) if part.kind == PartKind::Text && has_emoji(part) => {}
             Some(part) => part.files.push(file),
             None => message.other_files.push(file),
         }
@@ -446,8 +543,8 @@ fn add_files(db: &Connection, folder: &Path, message: &mut Message) -> rusqlite:
 }
 
 /// Apple keeps one reaction for each person and bubble, and replaces it when they
-/// change or remove it. We keep them all, so the last one counts. Stickers are
-/// apart: people can put several on a bubble.
+/// change or remove it. We keep them all, so the last one counts. Placed stickers
+/// are apart: people can put several on a bubble.
 fn add_reactions(
     db: &Connection,
     folder: &Path,
@@ -456,7 +553,7 @@ fn add_reactions(
 ) -> rusqlite::Result<()> {
     let mut statement = db.prepare_cached(
         "SELECT target_part, is_from_me, handle_id, kind, emoji, is_removal, reacted_at_ms,
-                attachment_id
+                attachment_id, is_placed
          FROM reaction WHERE target_guid = ?1
          -- Of two at the same time, the one that is still there.
          ORDER BY reacted_at_ms, is_removal DESC, reaction_id",
@@ -464,7 +561,20 @@ fn add_reactions(
     let mut rows = statement.query([&message.guid])?;
     while let Some(row) = rows.next()? {
         let sender = people.sender(row.get(1)?, row.get(2)?);
-        let reactions = &mut at(&mut message.parts, row.get(0)?).reactions;
+        let part = at(&mut message.parts, row.get(0)?);
+        let sticker = || match row.get(7)? {
+            Some(id) => files::by_id(db, Some(folder), id),
+            None => Ok(None),
+        };
+        if row.get(8)? {
+            part.stickers.push(PlacedSticker {
+                sender,
+                file: sticker()?,
+                at_ms: row.get(6)?,
+            });
+            continue;
+        }
+        let reactions = &mut part.reactions;
         let kind = match row.get::<_, String>(3)?.as_str() {
             "loved" => ReactionKind::Loved,
             "liked" => ReactionKind::Liked,
@@ -473,22 +583,13 @@ fn add_reactions(
             "emphasized" => ReactionKind::Emphasized,
             "questioned" => ReactionKind::Questioned,
             "emoji" => ReactionKind::Emoji(row.get(4)?),
-            _ => ReactionKind::Sticker(match row.get(7)? {
-                Some(id) => files::by_id(db, Some(folder), id)?,
-                None => None,
-            }),
+            _ => ReactionKind::Sticker(sticker()?),
         };
-        let (is_sticker, is_removal) = (is_sticker(&kind), row.get(5)?);
         // Two unknown senders may be two people.
-        if (is_removal || !is_sticker)
-            && sender != Sender::Unknown
-            && let Some(last) = reactions
-                .iter()
-                .rposition(|r| r.sender == sender && self::is_sticker(&r.kind) == is_sticker)
-        {
-            reactions.remove(last);
+        if sender != Sender::Unknown {
+            reactions.retain(|other| other.sender != sender);
         }
-        if !is_removal {
+        if !row.get::<_, bool>(5)? {
             reactions.push(Reaction {
                 sender,
                 kind,
@@ -497,10 +598,6 @@ fn add_reactions(
         }
     }
     Ok(())
-}
-
-fn is_sticker(kind: &ReactionKind) -> bool {
-    matches!(kind, ReactionKind::Sticker(_))
 }
 
 fn add_reply_counts(db: &Connection, message: &mut Message) -> rusqlite::Result<()> {

@@ -30,6 +30,24 @@ pub(crate) const TEXT_ONLY: &str = "\
     840c4e5344696374696f6e617279009584016901928498981d5f5f6b494d4d657373616765506172744174747269\
     627574654e616d658692848484084e534e756d626572008484074e5356616c7565009584012a848401719f018686\
     86";
+/// "🎉 Hey Sam, big news", two custom emoji, then "see x.y". It mentions Sam, "big"
+/// is bold and italic, "news" is animated, and "x.y" is a link.
+pub(crate) const STYLED: &str = "\
+    040b73747265616d747970656481e803840140848484194e534d757461626c6541747472696275746564537472696e67\
+    008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d75746162\
+    6c65537472696e67018484084e53537472696e67019584012b25f09f8e89204865792053616d2c20626967206e657773\
+    20efbfbcefbfbc2073656520782e7986840269490107928484840c4e5344696374696f6e617279009584016901928498\
+    981d5f5f6b494d4d657373616765506172744174747269627574654e616d658692848484084e534e756d626572008484\
+    074e5356616c7565009584012a849b9b00868699020392849a9b02928498981c5f5f6b494d4d656e74696f6e436f6e66\
+    69726d65644d656e74696f6e8692849898092b313535353031303086929b929c8699010299030392849a9b03929b929c\
+    928498981c5f5f6b494d546578744974616c69634174747269627574654e616d658692849d9e9f9b0186928498981a5f\
+    5f6b494d54657874426f6c644174747269627574654e616d658692a58699010199040492849a9b02928498981c5f5f6b\
+    494d546578744566666563744174747269627574654e616d658692849d9e9f9b0586929b929c8699010199050192849a\
+    9b03929b929c92849898225f5f6b494d46696c655472616e73666572475549444174747269627574654e616d65869284\
+    98980a4154542d454d4f4a493186928498981c5f5f6b494d456d6f6a69496d6167654174747269627574654e616d6586\
+    92a58699060192849a9b03929b929c92ab928498980a4154542d454d4f4a49328692ad92a58699010599070392849a9b\
+    0292849898165f5f6b494d4c696e6b4174747269627574654e616d658692848484054e5355524c009584016300928498\
+    980b68747470733a2f2f782e798686929b929c8686";
 pub(crate) const FIRST: &str = "\
     040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
     6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
@@ -130,12 +148,14 @@ impl World {
                      associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
                      associated_message_emoji TEXT, balloon_bundle_id TEXT,
                      thread_originator_guid TEXT, thread_originator_part TEXT,
-                     from_the_future INTEGER);
+                     expressive_send_style_id TEXT, error INTEGER DEFAULT 0,
+                     share_status INTEGER DEFAULT 0, from_the_future INTEGER);
                  CREATE TABLE attachment (
                      ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, uti TEXT, mime_type TEXT,
                      transfer_name TEXT, total_bytes INTEGER DEFAULT 0,
                      is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0,
-                     user_info BLOB, sticker_user_info BLOB, attribution_info BLOB);
+                     user_info BLOB, sticker_user_info BLOB, attribution_info BLOB,
+                     emoji_image_short_description TEXT);
                  CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
                  CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
                  CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
@@ -412,7 +432,7 @@ fn new_columns_are_kept_and_reported() {
         report
             .shape
             .missing_columns
-            .contains(&"message.share_status".to_owned())
+            .contains(&"message.share_direction".to_owned())
     );
     assert_eq!(
         world.get::<i64>("SELECT row_json ->> 'from_the_future' FROM message_raw"),
@@ -1671,4 +1691,129 @@ fn files_of_an_unencrypted_backup_are_checked() {
         "unreadable: not as long as the backup says"
     );
     assert!(world.blobs().is_empty());
+}
+
+/// A property list with one text value, in Apple's binary format.
+pub(crate) fn plist(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut dictionary = Dictionary::new();
+    for (key, value) in pairs {
+        dictionary.insert((*key).into(), Value::String((*value).into()));
+    }
+    let mut out = Cursor::new(Vec::new());
+    let value = Value::Dictionary(dictionary);
+    value.to_writer_binary(&mut out).unwrap();
+    out.into_inner()
+}
+
+impl World {
+    pub(crate) fn change(&self, name: &str, change: &str) {
+        let update = format!("UPDATE message SET {change} WHERE guid = ?1");
+        assert_eq!(self.apple.execute(&update, [guid(name)]).unwrap(), 1);
+    }
+
+    /// A message with [`STYLED`] text and its two Genmoji, one described.
+    pub(crate) fn styled_message(&self, name: &str, chat: i64, at: i64) {
+        self.message(name, chat, at, "");
+        self.body(name, STYLED);
+        for (index, description) in [Some("a dancing taco"), None].iter().enumerate() {
+            self.apple
+                .execute(
+                    "INSERT INTO attachment (guid, filename, mime_type, is_sticker,
+                                             sticker_user_info, emoji_image_short_description)
+                     VALUES (?1, '~/Library/Messages/Attachments/none', 'image/heic', 1, ?2, ?3)",
+                    params![
+                        format!("ATT-EMOJI{}", index + 1),
+                        plist(&[("pid", "com.apple.messages.genmoji")]),
+                        description
+                    ],
+                )
+                .unwrap();
+            self.apple(
+                "INSERT INTO message_attachment_join VALUES (
+                            (SELECT max(ROWID) FROM message), last_insert_rowid());",
+            );
+        }
+    }
+}
+
+#[test]
+fn styles_count_characters_in_the_saved_text() {
+    let mut world = World::new();
+    world.styled_message("a", 1, 10);
+    world.read(1000);
+    assert_eq!(
+        world.text("a").as_deref(),
+        Some("🎉 Hey Sam, big news  see x.y")
+    );
+    let spans = world.all(
+        "SELECT concat_ws('|', s.kind, substr(p.text, start_at + 1, end_at - start_at), s.value,
+                          start_at, a.description)
+         FROM message_span s JOIN message_part p USING (message_id, part_index)
+                             LEFT JOIN attachment a USING (attachment_id) ORDER BY seq",
+    );
+    assert_eq!(
+        spans,
+        [
+            "mention|Sam|+15550100|6",
+            "italic|big|11",
+            "bold|big|11",
+            "animation|news|big|15",
+            "emoji||20|a dancing taco",
+            "emoji||20",
+            "link|x.y|https://x.y|25",
+        ]
+    );
+}
+
+#[test]
+fn unsending_a_styled_message_removes_its_spans() {
+    let mut world = World::new();
+    world.styled_message("a", 1, 10);
+    world.change(
+        "a",
+        "expressive_send_style_id = 'com.apple.messages.effect.CKHeartEffect'",
+    );
+    world.read(1000);
+    let summary = edit_summary(1, &[], &[0]);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET attributedBody = NULL, date_edited = ?1, message_summary_info = ?2",
+            params![date(20), summary],
+        )
+        .unwrap();
+    world.read(2000);
+    for table in [
+        "message_span",
+        "attachment",
+        "message WHERE effect NOT NULL",
+    ] {
+        let left: i64 = world.get(&format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
+#[test]
+fn rows_from_an_older_version_are_parsed_again() {
+    let mut world = World::new();
+    world.styled_message("a", 1, 10);
+    world.change(
+        "a",
+        "expressive_send_style_id = 'com.apple.messages.effect.CKHappyBirthdayEffect'",
+    );
+    world.read(1000);
+    // As an archive from before spans and effects.
+    let old = "DELETE FROM message_span; UPDATE message SET effect = NULL;
+               UPDATE attachment SET description = NULL, sticker_source = NULL;
+               UPDATE message_raw SET parse_version = 1;";
+    world.archive.db.execute_batch(old).unwrap();
+    let report = world.read(1000);
+    // Our reading of it changed, not the message.
+    assert_eq!((report.messages_new, report.messages_changed), (0, 0));
+    let effect: String = world.get("SELECT effect FROM message");
+    assert_eq!(effect, "balloons");
+    let count: i64 = world.get("SELECT COUNT(*) FROM message_span");
+    assert_eq!(count, 7);
+    let described: i64 = world.get("SELECT COUNT(description) FROM attachment");
+    assert_eq!(described, 1);
 }

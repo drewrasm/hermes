@@ -18,6 +18,20 @@ pub struct File {
     /// Messages doesn't show it either, such as the data behind a link preview.
     pub is_hidden: bool,
     pub state: FileState,
+    /// Apple's description, such as what a Genmoji was made from.
+    pub description: Option<String>,
+    /// Where a sticker is from, if Apple says.
+    pub sticker_source: Option<StickerSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StickerSource {
+    Genmoji,
+    Memoji,
+    /// Cut out of a photo.
+    Photo,
+    /// A sticker app, by its name or, without one, its id.
+    App(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +59,9 @@ pub enum FileState {
 
 const COLUMNS: &str = "coalesce(a.same_as, a.attachment_id), a.transfer_name, a.mime_type,
     a.media_kind, a.is_sticker, a.is_hidden, a.copy_status, a.missing_detail, f.sha256,
-    f.extension, f.size_bytes";
+    f.extension, f.size_bytes, a.description, a.sticker_source, a.sticker_app";
+/// How many those are.
+const COLUMN_COUNT: usize = 14;
 
 /// A message's files, each with its bubble, in order. Ones that no bubble names
 /// come last. `folder` is the archive's; without it, paths are relative to it.
@@ -63,7 +79,7 @@ pub(super) fn of_message(
     let mut rows = statement.query([message])?;
     let mut found: Vec<(Option<i64>, File)> = Vec::new();
     while let Some(row) = rows.next()? {
-        let (part, file) = (row.get(11)?, read(row, folder)?);
+        let (part, file) = (row.get(COLUMN_COUNT)?, read(row, folder)?);
         match found.iter_mut().find(|(_, other)| other.id == file.id) {
             Some((known, other)) => {
                 *known = known.or(part);
@@ -110,6 +126,8 @@ impl File {
         }
         self.name = self.name.take().or(other.name);
         self.mime_type = self.mime_type.take().or(other.mime_type);
+        self.description = self.description.take().or(other.description);
+        self.sticker_source = self.sticker_source.take().or(other.sticker_source);
     }
 }
 
@@ -144,6 +162,14 @@ fn read(row: &Row<'_>, folder: Option<&Path>) -> rusqlite::Result<File> {
         kind,
         is_hidden: row.get(5)?,
         state,
+        description: row.get(11)?,
+        sticker_source: match row.get::<_, Option<String>>(12)?.as_deref() {
+            Some("genmoji") => Some(StickerSource::Genmoji),
+            Some("memoji") => Some(StickerSource::Memoji),
+            Some("photo") => Some(StickerSource::Photo),
+            Some(_) => row.get::<_, Option<String>>(13)?.map(StickerSource::App),
+            None => None,
+        },
     })
 }
 
