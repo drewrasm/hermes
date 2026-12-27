@@ -74,7 +74,7 @@ pub(super) fn check(
             .query_row([guid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))
             .optional()?;
         let Some(attachment) = attachment else {
-            note(Outcome::Unreadable("unknown format".into()));
+            note(Outcome::Unreadable(super::UNKNOWN_FORMAT.into()));
             continue;
         };
         match files::find(root, attachment, Some(attachment.total_bytes)) {

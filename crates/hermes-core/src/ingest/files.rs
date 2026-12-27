@@ -62,6 +62,11 @@ impl Original<'_> {
     }
 }
 
+/// Why we didn't look for a file: nobody said where another Mac's files are.
+pub(crate) const NO_FOLDER: &str = "no attachment folder given";
+/// The `missing_detail` of an attachment until a run has looked for its file.
+pub(crate) const NOT_COPIED_YET: &str = "not copied yet";
+
 /// What we found out about one attachment.
 pub(crate) enum Outcome {
     Stored {
@@ -355,7 +360,7 @@ pub(crate) fn find<'a>(
         Root::Here => None,
         Root::In(root) => Some(root.as_str()),
         Root::Unknown => {
-            return Err(Outcome::Unreadable("no attachment folder given".into()));
+            return Err(Outcome::Unreadable(NO_FOLDER.into()));
         }
     };
     let path = attachment

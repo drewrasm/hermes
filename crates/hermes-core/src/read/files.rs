@@ -34,7 +34,7 @@ pub enum StickerSource {
     App(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileKind {
     Photo,
     Video,
@@ -42,6 +42,25 @@ pub enum FileKind {
     Audio,
     Sticker,
     Other,
+}
+
+impl FileKind {
+    /// From the `media_kind`, `is_sticker`, `transfer_name` and `mime_type` columns.
+    pub(super) fn new(
+        media: &str,
+        is_sticker: bool,
+        name: Option<&str>,
+        mime_type: Option<&str>,
+    ) -> Self {
+        match media {
+            _ if is_sticker => Self::Sticker,
+            "image" => Self::Photo,
+            "video" => Self::Video,
+            "audio" if is_voice_note(name, mime_type) => Self::VoiceNote,
+            "audio" => Self::Audio,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Whether we have the file.
@@ -135,14 +154,7 @@ fn read(row: &Row<'_>, folder: Option<&Path>) -> rusqlite::Result<File> {
     let (name, mime_type): (Option<String>, Option<String>) = (row.get(1)?, row.get(2)?);
     let (media, detail): (String, _) = (row.get(3)?, row.get(7)?);
     let (status, sha256): (String, Option<String>) = (row.get(6)?, row.get(8)?);
-    let kind = match media.as_str() {
-        _ if row.get(4)? => FileKind::Sticker,
-        "image" => FileKind::Photo,
-        "video" => FileKind::Video,
-        "audio" if is_voice_note(name.as_deref(), mime_type.as_deref()) => FileKind::VoiceNote,
-        "audio" => FileKind::Audio,
-        _ => FileKind::Other,
-    };
+    let kind = FileKind::new(&media, row.get(4)?, name.as_deref(), mime_type.as_deref());
     let state = match sha256 {
         Some(sha256) => {
             let extension: Option<String> = row.get(9)?;

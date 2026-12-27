@@ -5,6 +5,7 @@
 
 mod conversations;
 mod files;
+mod health;
 mod messages;
 mod runs;
 
@@ -16,6 +17,10 @@ use crate::archive::{self, ArchiveError};
 
 pub use conversations::{Conversation, Kind, Preview, PreviewContent, Section, Sender};
 pub use files::{File, FileKind, FileState, StickerSource};
+pub use health::{
+    Activity, ActivityKind, Check, Dates, Device, FileProblem, Health, Outcome, Save, Space,
+    Status, UnsavedFile, UnsavedFiles,
+};
 pub use messages::{
     Event, Link, Message, MessageKind, Page, Part, PartKind, Place, PlacedSticker, Quote, Reaction,
     ReactionKind, ReplyTo, Revision, Start, start_of_day,

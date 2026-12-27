@@ -121,7 +121,7 @@ pub(super) fn survivor(db: &Connection, id: i64) -> rusqlite::Result<Option<i64>
     .optional()
 }
 
-fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation>> {
+pub(super) fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation>> {
     let people = People::load(db)?;
     let mut chats = chats(db, only)?;
     let members = members(db)?;

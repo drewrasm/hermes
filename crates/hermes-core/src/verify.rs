@@ -1,5 +1,6 @@
 //! Verify: check that everything in this Mac's Messages database is in the
-//! archive (#10). Never changes what is in the archive.
+//! archive (#10). Never changes the messages or files in the archive, unless it is
+//! asked to repair them. It only adds a line about what it found.
 //!
 //! It reads the source itself and compares it with what was saved, rather than
 //! trusting what ingest reported. What it shares with ingest is how a row is
@@ -17,7 +18,7 @@ use std::{
 };
 
 use imessage_database::{
-    rusqlite::{Connection, OptionalExtension, params},
+    rusqlite::{self, Connection, OptionalExtension, params},
     tables::{attachment::Attachment, capabilities::Capabilities, chat::Chat, table::Table as _},
 };
 use serde_json::{Map, Value, json};
@@ -26,13 +27,16 @@ use crate::{
     archive::Archive,
     ingest::{
         self, IngestError, Input, Mac, Progress, Stage,
-        files::Root,
+        files::{NO_FOLDER, Root},
         parse::Content,
         shape::{self, RawRow},
         store::{self, Rank},
     },
     source,
 };
+
+/// Why we didn't look for the file of an attachment that doesn't parse.
+const UNKNOWN_FORMAT: &str = "unknown format";
 
 /// Rows between progress reports.
 const PROGRESS_EVERY: u64 = 250;
@@ -129,6 +133,25 @@ pub enum Verdict {
     NotVerified,
 }
 
+impl Verdict {
+    /// As in the `verify_check` table.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::FilesMissing => "files_missing",
+            Self::NotVerified => "not_verified",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "verified" => Self::Verified,
+            "files_missing" => Self::FilesMissing,
+            _ => Self::NotVerified,
+        }
+    }
+}
+
 /// What verify found. Counts and column names only, never content.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -142,6 +165,9 @@ pub struct Report {
     pub leftover_snapshot: Option<PathBuf>,
     /// Time Machine may have copied the snapshot we made.
     pub snapshot_backed_up: bool,
+    /// What we found could not be saved in the archive, such as on a read-only
+    /// drive.
+    pub not_recorded: bool,
 }
 
 impl Report {
@@ -172,7 +198,7 @@ impl Report {
 ///
 /// `attachment_root` is as for [`ingest::run`]. `repair` replaces damaged files
 /// in the archive whose original is still here and has the hash we recorded.
-/// Nothing else is ever changed.
+/// Nothing else is ever changed, but the result is saved for the app to show.
 pub fn run(
     archive: &Archive,
     input: &Input,
@@ -287,13 +313,53 @@ fn check(
     let (messages, links) = verify.messages(on_progress)?;
     let chats = verify.chats()?;
     let (attachments, wanted) = verify.attachments(&links)?;
-    Ok(Report {
+    let mut report = Report {
         messages,
         chats,
         attachments,
         files: files::check(db, archive.folder(), root, &wanted, repair, on_progress)?,
         ..Report::default()
-    })
+    };
+    // The check itself is done, and what it found still counts.
+    report.not_recorded = record(db, source_id, as_of_ms, &report).is_err();
+    Ok(report)
+}
+
+/// Save what a check found. The archive is open for reading only, apart from this.
+fn record(db: &Connection, source_id: i64, as_of_ms: i64, report: &Report) -> rusqlite::Result<()> {
+    let sum = |of: fn(&Counts) -> u64| report.tables().into_iter().map(of).sum::<u64>() as i64;
+    let total = |reasons: &BTreeMap<String, u64>| reasons.values().sum::<u64>();
+    let files = &report.files;
+    let unchecked: u64 = [NO_FOLDER, UNKNOWN_FORMAT]
+        .into_iter()
+        .filter_map(|why| files.unreadable.get(why))
+        .sum();
+    let query_only: bool = db.pragma_query_value(None, "query_only", |r| r.get(0))?;
+    db.pragma_update(None, "query_only", false)?;
+    let saved = db.execute(
+        "INSERT INTO verify_check (source_id, source_as_of_ms, finished_at_ms, verdict,
+                                   messages_seen, files_seen, not_saved_yet, rows_wrong,
+                                   files_damaged, files_repaired, files_unsure, files_missing,
+                                   files_unchecked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            source_id,
+            as_of_ms,
+            ingest::now_ms(),
+            report.verdict().as_str(),
+            report.messages.seen as i64,
+            files.archived as i64,
+            sum(|c| c.not_ingested + c.changed) + (files.not_copied + files.grown) as i64,
+            sum(|c| c.missing + c.wrong + c.no_guid),
+            total(&files.damaged) as i64,
+            files.repaired as i64,
+            (total(&files.unreadable) - unchecked + files.different) as i64,
+            total(&files.missing) as i64,
+            unchecked as i64,
+        ],
+    );
+    db.pragma_update(None, "query_only", query_only)?;
+    saved.map(|_| ())
 }
 
 /// Address and service of each of Apple's handles. Those without an address are

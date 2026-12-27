@@ -19,6 +19,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_link_devices.sql"),
     include_str!("../migrations/0003_contacts.sql"),
     include_str!("../migrations/0004_message_details.sql"),
+    include_str!("../migrations/0005_checks.sql"),
 ];
 
 /// The version a database is at after every migration here has run.

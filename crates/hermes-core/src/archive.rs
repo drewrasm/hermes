@@ -151,7 +151,7 @@ impl Archive {
     }
 
     /// Open an archive only to check it. Never creates or upgrades one, or
-    /// changes what is saved in it, but keeps others from writing to it while it
+    /// changes the messages and files in it, but keeps others from writing to it while it
     /// is open. SQLite may still undo what an interrupted run left half done.
     pub fn open_to_read(folder: &Path) -> Result<Self, ArchiveError> {
         let found = find(folder)?;
