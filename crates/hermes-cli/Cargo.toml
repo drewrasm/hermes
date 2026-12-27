@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 hermes-core.workspace = true
 clap.workspace = true
+rpassword = "7"

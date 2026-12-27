@@ -18,8 +18,14 @@ use imessage_database::{
 };
 use sha2::{Digest, Sha256};
 
+use crabapple::backup::models::file::BackupFileEntry;
+
 use super::{IngestError, Progress, Report, Stage, now_ms};
-use crate::{archive, snapshot::available_space};
+use crate::{
+    archive,
+    iphone::{BackupError, Contents},
+    snapshot::available_space,
+};
 
 const BATCH_FILES: usize = 200;
 const BATCH_BYTES: u64 = 1 << 30;
@@ -27,15 +33,33 @@ const BATCH_BYTES: u64 = 1 << 30;
 const KEEP_FREE_BYTES: u64 = 1 << 30;
 
 /// Where the files Apple's rows point to are.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Root {
+#[derive(Clone)]
+pub(crate) enum Root<'a> {
     /// In this user's Messages folder.
     Here,
     /// In a copy of another Mac's Messages folder.
     In(String),
+    /// In an iPhone backup.
+    Backup(&'a Contents),
     /// On another Mac, and we weren't told where. This Mac's own files must not
     /// be taken for them.
     Unknown,
+}
+
+/// Where to read one attachment's file.
+pub(crate) enum Original<'a> {
+    File(PathBuf),
+    /// Encrypted, in an iPhone backup.
+    Encrypted(&'a Contents, Box<BackupFileEntry>),
+}
+
+impl Original<'_> {
+    fn open(&self) -> io::Result<Box<dyn Read + '_>> {
+        match self {
+            Self::File(path) => Ok(Box::new(fs::File::open(path)?)),
+            Self::Encrypted(backup, entry) => backup.reader(entry),
+        }
+    }
 }
 
 /// What we found out about one attachment.
@@ -59,7 +83,7 @@ pub(crate) enum CopyError {
 pub(super) struct Files<'a> {
     pub db: &'a mut Connection,
     pub folder: &'a Path,
-    pub root: &'a Root,
+    pub root: &'a Root<'a>,
     pub run_id: i64,
     /// The archive has a newer look at this source.
     pub outdated: bool,
@@ -115,13 +139,18 @@ impl Files<'_> {
                 Ok((_, size)) if stored.is_some_and(|stored| self.outdated || size <= stored) => {
                     continue;
                 }
-                Ok((path, _)) => match self.store(&path, attachment, stored, incoming, &mut recent)
-                {
-                    Ok(Some(outcome)) => outcome,
-                    Ok(None) => continue,
-                    Err(CopyError::Source(err)) => Outcome::Unreadable(err.kind().to_string()),
-                    Err(CopyError::Archive(err)) => return Err(err),
-                },
+                Ok((original, _)) => {
+                    match self.store(&original, attachment, stored, incoming, &mut recent) {
+                        Ok(Some(outcome)) => outcome,
+                        Ok(None) => continue,
+                        // Then every other file may fail too, or be another one.
+                        Err(CopyError::Source(_)) if self.root.changed() => {
+                            return Err(IngestError::Backup(BackupError::Changed));
+                        }
+                        Err(CopyError::Source(err)) => Outcome::Unreadable(err.kind().to_string()),
+                        Err(CopyError::Archive(err)) => return Err(err),
+                    }
+                }
                 Err(outcome) => outcome,
             };
             match &outcome {
@@ -144,14 +173,14 @@ impl Files<'_> {
         if !wanted.is_empty() {
             on_progress(Progress::new(Stage::Files, wanted.len(), wanted.len()));
         }
-        Ok(())
+        self.require_same_source()
     }
 
     /// Copy one file into place, unless we have its bytes already. Returns
     /// `None` if it turned out no larger than the copy we have.
     pub fn store(
         &self,
-        path: &Path,
+        original: &Original,
         attachment: &Attachment,
         stored: Option<u64>,
         incoming: &Path,
@@ -162,7 +191,7 @@ impl Files<'_> {
             |err| CopyError::Archive(IngestError::Io(path, err))
         };
         remove_if_there(incoming).map_err(at(incoming))?;
-        let (sha256, size) = copy_and_hash(path, incoming)?;
+        let (sha256, size) = copy_and_hash(original, incoming)?;
         // It may have changed since we looked.
         if stored.is_some_and(|stored| size <= stored) {
             return Ok(None);
@@ -196,10 +225,23 @@ impl Files<'_> {
         }))
     }
 
+    /// Fail if a new iPhone backup has replaced the one we're reading.
+    fn require_same_source(&self) -> Result<(), IngestError> {
+        match self.root.changed() {
+            true => Err(IngestError::Backup(BackupError::Changed)),
+            false => Ok(()),
+        }
+    }
+
     /// Save what we found out about a batch of attachments.
     fn record(&mut self, batch: &mut Vec<(String, Outcome)>) -> Result<(), IngestError> {
         if batch.is_empty() {
             return Ok(());
+        }
+        // What we read may be from another backup than the messages.
+        if let Err(changed) = self.require_same_source() {
+            batch.clear();
+            return Err(changed);
         }
         // Each file has been handed to the drive. This makes the drive write
         // out everything it was handed, which is too slow to do for each.
@@ -265,13 +307,51 @@ impl Files<'_> {
     }
 }
 
-/// The path and size of an attachment's file, or why there isn't one.
-pub(crate) fn find(
-    root: &Root,
+impl Root<'_> {
+    /// Whether the files we're reading may have been replaced by others.
+    fn changed(&self) -> bool {
+        matches!(self, Self::Backup(backup) if backup.changed())
+    }
+}
+
+/// Where an attachment's file is and its size, or why there isn't one.
+pub(crate) fn find<'a>(
+    root: &Root<'a>,
     attachment: &Attachment,
     declared: Option<i64>,
-) -> Result<(PathBuf, u64), Outcome> {
+) -> Result<(Original<'a>, u64), Outcome> {
+    let missing_bytes = |size: u64| size == 0 && declared.is_some_and(|size| size > 0);
     let root = match root {
+        Root::Backup(backup) => {
+            let filename = attachment.filename.as_deref().unwrap_or_default();
+            if filename.is_empty() {
+                return Err(Outcome::Missing("no path"));
+            }
+            let entry = backup
+                .attachment(filename)
+                .map_err(|_| Outcome::Unreadable("unreadable entry in the backup".into()))?
+                .ok_or(Outcome::Missing("not in the backup"))?;
+            let size = entry.metadata.size;
+            if missing_bytes(size) {
+                return Err(Outcome::Missing("empty file"));
+            }
+            let original = match backup.plain_path(&entry) {
+                Some(path) => {
+                    let failed = |err: io::Error| Outcome::Unreadable(err.kind().to_string());
+                    // It could be a link to any file on this Mac.
+                    let real = path.canonicalize().map_err(failed)?;
+                    if !real.starts_with(backup.folder().canonicalize().map_err(failed)?) {
+                        return Err(Outcome::Unreadable("outside the backup".into()));
+                    }
+                    if fs::metadata(&real).map_err(failed)?.len() != size {
+                        return Err(Outcome::Unreadable("not as long as the backup says".into()));
+                    }
+                    Original::File(real)
+                }
+                None => Original::Encrypted(backup, Box::new(entry)),
+            };
+            return Ok((original, size));
+        }
         Root::Here => None,
         Root::In(root) => Some(root.as_str()),
         Root::Unknown => {
@@ -300,10 +380,10 @@ pub(crate) fn find(
     if !found.is_file() {
         return Err(Outcome::Unreadable("not a file".into()));
     }
-    if found.len() == 0 && declared.is_some_and(|size| size > 0) {
+    if missing_bytes(found.len()) {
         return Err(Outcome::Missing("empty file"));
     }
-    Ok((path, found.len()))
+    Ok((Original::File(path), found.len()))
 }
 
 /// Make the folder for files, and return where to put one until we know its name.
@@ -320,7 +400,7 @@ fn prepare(archive: &Path) -> Result<PathBuf, IngestError> {
 /// more.
 pub(crate) fn restore(
     archive: &Path,
-    original: &Path,
+    original: &Original,
     target: &Path,
     sha256: &str,
 ) -> Result<bool, CopyError> {
@@ -358,7 +438,18 @@ fn extension(attachment: &Attachment) -> Option<String> {
 }
 
 /// Copy a file to `to`, which must not exist, and return its SHA-256 and size.
-fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
+fn copy_and_hash(from: &Original, to: &Path) -> Result<(String, u64), CopyError> {
+    match from {
+        Original::File(path) => copy_file(path, to),
+        Original::Encrypted(_, entry) => write_and_hash(
+            from.open().map_err(CopyError::Source)?,
+            entry.metadata.size,
+            to,
+        ),
+    }
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
     let archive = |err| CopyError::Archive(IngestError::Io(to.to_path_buf(), err));
     let source = fs::File::open(from).map_err(CopyError::Source)?;
     if clone(&source, to) {
@@ -374,6 +465,14 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
     }
 
     let size = source.metadata().map_err(CopyError::Source)?.len();
+    // No more than we check there is space for. If the file is growing, the next
+    // run copies it again.
+    write_and_hash(source.take(size), size, to)
+}
+
+/// Write `size` bytes from `from` to a new file.
+fn write_and_hash(mut from: impl Read, size: u64, to: &Path) -> Result<(String, u64), CopyError> {
+    let archive = |err| CopyError::Archive(IngestError::Io(to.to_path_buf(), err));
     let folder = to.parent().unwrap_or(to);
     let available = available_space(folder).map_err(|err| archive(err.into()))?;
     if available < size.saturating_add(KEEP_FREE_BYTES) {
@@ -388,16 +487,18 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
         .mode(0o600)
         .open(to)
         .map_err(archive)?;
-    // No more than we checked there is space for. If the file is growing, the
-    // next run copies it again.
-    let hashed = pump(&mut source.take(size), Some(&mut copy), to)?;
+    let hashed = pump(&mut from, Some(&mut copy), to)?;
     rustix::fs::fsync(&copy).map_err(|err| archive(err.into()))?;
     Ok(hashed)
 }
 
 /// The SHA-256 and size of a file.
 pub(crate) fn hash(path: &Path) -> io::Result<(String, u64)> {
-    pump(&mut fs::File::open(path)?, None, path).map_err(|err| match err {
+    hash_original(&Original::File(path.to_path_buf()))
+}
+
+pub(crate) fn hash_original(original: &Original) -> io::Result<(String, u64)> {
+    pump(&mut original.open()?, None, Path::new("")).map_err(|err| match err {
         CopyError::Source(err) => err,
         // There is nothing to write.
         CopyError::Archive(err) => io::Error::other(err),
@@ -477,7 +578,7 @@ mod tests {
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
         let content = vec![7; (1 << 20) + 3];
         fs::write(&from, &content).unwrap();
-        let Ok(copied) = copy_and_hash(&from, &to) else {
+        let Ok(copied) = copy_file(&from, &to) else {
             panic!("copy failed");
         };
         assert_eq!(fs::read(&to).unwrap(), content);

@@ -213,7 +213,7 @@ pub fn create(
     let staging =
         Staging::create(folder, &stamp).map_err(|err| SnapshotError::Io(folder.clone(), err))?;
     // Before any messages are in it.
-    let excluded_from_backups = exclude_from_backups(&staging.path);
+    let excluded_from_backups = exclude_from_backups(&[&staging.path]);
 
     let mut dst = staging.open()?;
     {
@@ -258,7 +258,7 @@ pub fn create(
 ///
 /// `chat.db` is in WAL mode and the copy inherits that, so just reading it
 /// would create `-wal` and `-shm` files next to it.
-fn finish(db: Connection) -> Result<(), SnapshotError> {
+pub(crate) fn finish(db: Connection) -> Result<(), SnapshotError> {
     let mode: String = db.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
     if mode != "delete" {
         return Err(SnapshotError::Damaged(format!(
@@ -274,6 +274,18 @@ fn finish(db: Connection) -> Result<(), SnapshotError> {
 
 fn close(db: Connection) -> Result<(), SnapshotError> {
     db.close().map_err(|(_, err)| err.into())
+}
+
+/// Start a private place for a database that isn't in use, such as one taken out
+/// of an iPhone backup. `folder` must be one that only we use.
+pub(crate) fn workspace(folder: &Path) -> Result<Staging, SnapshotError> {
+    let io = |err| SnapshotError::Io(folder.to_path_buf(), err);
+    refuse_messages_folder(folder)?;
+    prepare_folder(folder).map_err(io)?;
+    let folder = folder.canonicalize().map_err(io)?;
+    refuse_messages_folder(&folder)?;
+    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+    Staging::create(&folder, &stamp).map_err(io)
 }
 
 fn refuse_existing(path: &Path) -> Result<(), SnapshotError> {
@@ -403,31 +415,45 @@ pub(crate) fn available_space(folder: &Path) -> rustix::io::Result<u64> {
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
-/// Mark a file so Time Machine skips it. The mark is on the file itself, so it
-/// stays when the file is renamed.
+/// Mark files so Time Machine skips them. The mark is on the file itself, so it
+/// stays when the file is renamed. Takes a second, and much longer for a folder.
 #[cfg(target_os = "macos")]
-fn exclude_from_backups(path: &Path) -> bool {
-    std::process::Command::new("/usr/bin/tmutil")
-        .arg("addexclusion")
-        .arg(path)
-        .output()
-        .is_ok_and(|out| out.status.success())
+pub(crate) fn exclude_from_backups(files: &[&Path]) -> bool {
+    use std::process::{Command, Stdio};
+    let running: Vec<_> = files
+        .iter()
+        .map(|file| {
+            Command::new("/usr/bin/tmutil")
+                .arg("addexclusion")
+                .arg(file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        })
+        .collect();
+    // Wait for every one, even if another has failed.
+    running
+        .into_iter()
+        .filter_map(|started| started.ok()?.wait().ok())
+        .filter(|status| status.success())
+        .count()
+        == files.len()
 }
 
 /// There is no Time Machine elsewhere.
 #[cfg(not(target_os = "macos"))]
-fn exclude_from_backups(_: &Path) -> bool {
+pub(crate) fn exclude_from_backups(_: &[&Path]) -> bool {
     true
 }
 
 /// The copy while it is being made: a file in a private folder of its own, next
 /// to where it will end up. SQLite's side files land in there too, so dropping
 /// this cleans up everything of ours and nothing else.
-struct Staging {
-    folder: PathBuf,
-    path: PathBuf,
+pub(crate) struct Staging {
+    pub(crate) folder: PathBuf,
+    pub(crate) path: PathBuf,
     /// Our file, kept open so we can tell if the path stops leading to it.
-    file: fs::File,
+    pub(crate) file: fs::File,
     /// The folder, locked so that other runs know this one is alive. Not the
     /// file, because SQLite has its own locks on that.
     _lock: fs::File,
@@ -480,7 +506,7 @@ impl Staging {
     /// Open our file as a database. Never creates one: an empty database would
     /// pass every later check. Fails if the path leads to another file, which
     /// someone else who can write to the parent folder could arrange.
-    fn open(&self) -> Result<Connection, SnapshotError> {
+    pub(crate) fn open(&self) -> Result<Connection, SnapshotError> {
         let db = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
