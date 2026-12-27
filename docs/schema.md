@@ -30,6 +30,8 @@ reaction ─▶ chat, handle, (sticker) ┘        ingest_run ─▶ source
 
 handle ◀─ handle_contact ─▶ contact
 
+verify_check ─▶ source
+
 message_raw ◀─ message_source ─▶ source      (same for chat_source, attachment_source)
 
 message_raw ◀─ message_chat_raw ─▶ chat_raw
@@ -286,6 +288,29 @@ archive. A reader in the middle of a query can block that; the next writer then 
   `hermes:<message guid>:<position>` and are marked by the prefix.
 - Files nothing refers to (`v_unreferenced_blob`) are deleted after a **successful** ingest or sync only.
   The file goes before its row, so one that was missed is found again.
+
+## Checks
+
+`verify_check` has a row for each finished `hermes verify`: which source it compared, the verdict, and
+counts (#53). No names or content. It is the only thing a check writes, unless it repairs files, and one
+that stops with an error saves nothing. If the row can't be written, verify warns and its result still
+stands.
+
+`files_damaged` is about every file in the archive, whichever source was compared, so only the newest check
+counts for it. The other counts are about that check's own source.
+
+## Archive health
+
+The read API works all of this out from what other tables already have, so ingest does nothing for it:
+
+- **New messages in a run**: those whose earliest `first_seen_run_id`, over all sources, is that run.
+  Reactions and group events don't count.
+- **New files in a run**: those whose `file_blob.stored_at_ms` falls after it started and before the next
+  one did. Only one run can be going at a time.
+- **Dates per device**: from `message_source`, once with and once without rows that are `gone`. A row that
+  is `gone` is never called deleted: it may only have moved to iCloud.
+- **Background files**: attachments that are hidden, or have no MIME type and no bubble. They are mostly
+  what link previews are made of (#28), so they are counted apart and don't change the status.
 
 ## Search
 

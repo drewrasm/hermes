@@ -1,3 +1,5 @@
+mod health;
+
 use std::{
     io::{self, IsTerminal, Write, stderr, stdin, stdout},
     path::{Path, PathBuf},
@@ -80,8 +82,9 @@ enum Command {
     },
     /// Check that everything in Messages on this Mac is in a Hermes archive.
     ///
-    /// Changes nothing in the archive unless you pass --repair. Reads every attachment file, so it can take a
-    /// while. Fails if anything on this Mac is missing from the archive or
+    /// Changes no messages or files in the archive unless you pass --repair. It
+    /// only saves its result, for `hermes query health`. Reads every attachment
+    /// file, so it can take a while. Fails if anything on this Mac is missing from the archive or
     /// different.
     Verify {
         /// Folder of the archive
@@ -133,6 +136,17 @@ enum Query {
         /// How many messages to show
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..))]
         limit: u16,
+    },
+    /// Show how the archive is doing: when each device was last saved, what was
+    /// added, the space used, and problems. Counts only, without --files.
+    Health {
+        /// The archive's folder
+        #[arg(long)]
+        archive: PathBuf,
+        /// List the files that are not in the archive instead: date, kind, name,
+        /// conversation, why
+        #[arg(long)]
+        files: bool,
     },
 }
 
@@ -232,6 +246,9 @@ fn main() -> ExitCode {
         Command::Query {
             what: Query::Conversations { archive, junk },
         } => list_conversations(&archive, junk),
+        Command::Query {
+            what: Query::Health { archive, files },
+        } => health::show(&archive, files),
         Command::Query {
             what:
                 Query::Messages {
@@ -981,6 +998,9 @@ fn summarize_verify(report: &verify::Report, repair: bool) {
     }
     if let Some(path) = &report.leftover_snapshot {
         warn_leftover(path);
+    }
+    if report.not_recorded {
+        eprintln!("Warning: this result could not be saved in the archive.");
     }
     let elsewhere = "Your iPhone or iCloud may have more, so don't delete anything yet.";
     match report.verdict() {

@@ -26,6 +26,9 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Sync**: a repeat ingest into an archive that already exists. Reads the whole source, writes only what changed (#11). Not built yet.
 - **Verify**: proving every message and attachment in the source is in the archive (#10). It says nothing about what is only on an iPhone or in iCloud.
 - **Safe to free up**: what Hermes tells the user only after verify passes with nothing missing, and the iPhone was compared too (#38). Never shown while iCloud-only items are missing (#28). `hermes verify` never says it.
+- **Check**: one finished verify, with its result saved in the archive.
+- **Archive health**: what the archive knows about itself: when each device was last saved, what was added, the space used, and problems (#53). It can't see what a device has now, so the best it says is "no known problems".
+- **Background file**: an attachment Messages doesn't show as a file, such as the data behind a link preview. Counted apart from files people would miss.
 - **Doctor**: diagnostics about the source and archive, such as access and counts (`hermes doctor`).
 
 ### Apple's data
@@ -75,7 +78,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::iphone`: finds iPhone backups, unlocks them with `crabapple`, and reads the Messages database and attachment files in them. `hermes ingest --iphone --archive <folder>` saves the newest one to the archive.
 - `hermes-core::contacts`: reads names, phone numbers and emails from the Mac's Contacts. Ingest saves the names it can match and joins people's handles with them.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
-- `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations and pages through their messages; `hermes query conversations` and `hermes query messages` print them. The rest is #2.
+- `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations and pages through their messages; `hermes query conversations` and `hermes query messages` print them. `hermes query health` prints how the archive is doing. The rest is #2.
 - No sync or app yet. Those are #45 and the UI epic.
 
 Planned flow:
@@ -87,6 +90,18 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-27: Archive health (#53)
+
+Details: `docs/schema.md` > Checks and > Archive health.
+
+- **Every verify saves its result**, in its own table. **Why**: the screen shows the last check and past ones. **Rejected**: keeping only the latest.
+- **What a run added is worked out from what we already store.** **Why**: it works for past runs, and ingest stays as it is. **Rejected**: the count in `ingest_run`, which includes reactions; recording it at each ingest. **Limit**: the same file sent twice counts once, and one that was copied again counts in the later run.
+- **Each device shows two date ranges**: everything it ever gave us, and what it still had at its last save. The archive has one of its own. **Limit**: a range says nothing about gaps.
+- **A status, worst first**: nothing saved, last save failed, last check found a problem, files missing, some of it can't be shown yet, no known problems. **Why**: the app and CLI say the same. **Rejected**: "You're protected, every message is saved", which the archive can't know. **Limit**: a save that failed before it could read the messages, such as without Full Disk Access, leaves no trace in the archive.
+- **Files not copied are listed one by one**, with their conversation, and never called "in iCloud" (#28). Background files are counted apart and don't change the status.
+- **Space is the size of the files plus the database.** **Rejected**: measuring the drive, since macOS doesn't easily tell which space is shared with the originals.
+- **Devices are called "This Mac", "Mac", "iPhone" or the name given with `--source-name`**, with a number if there are several. **Later**: their real names, which ingest would have to save.
 
 ### 2026-12-27: Events, effects and text styles (#50)
 
@@ -165,7 +180,7 @@ Agreed, not built yet.
 - **Three results**: verified; verified, with files missing from this Mac; not verified. **Why**: some attachments have no file here, and nothing can be done about that on this Mac. The first two count as success. An original we can't read, or that differs from our copy, is not verified.
 - **Reasons for missing files are only what we can see** (no path, no file, empty file). Telling iCloud from expired is #28.
 - **`--repair` puts back damaged or deleted files in the archive**, only from an original whose hash is the one we recorded. One it can't read is left alone, as it may be intact. **Why**: ingest doesn't look at files it has already stored, and verify has just read both. **Rejected**: ingest checking every file (makes each run slow); replacing our copy when the original differs without having grown (we can't tell which is right, so it is only reported).
-- **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Verify also doesn't save its result yet. **Later**: a table for it, once the app shows it.
+- **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Since #53 it does save its own result.
 
 ### 2026-12-25: Ingest (#9)
 
