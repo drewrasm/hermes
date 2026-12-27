@@ -230,7 +230,7 @@ fn print_conversation(out: &mut impl Write, c: &Conversation) -> io::Result<()> 
         let sender = match &preview.sender {
             Sender::Me => "You: ".into(),
             // In a conversation with one person, it's clear who.
-            Sender::Person(person) if c.is_group => format!("{}: ", person.short_label()),
+            Sender::Person(person) if c.is_group => format!("{}: ", c.label(person)),
             Sender::Person(_) | Sender::Unknown => String::new(),
         };
         write!(out, " | {}", printable(&format!("{sender}{content}")))?;

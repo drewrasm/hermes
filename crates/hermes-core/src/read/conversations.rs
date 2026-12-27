@@ -162,6 +162,23 @@ fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation
     Ok(found)
 }
 
+/// What to call someone among these people: their first name, unless someone
+/// else has the same one.
+fn among<'a>(people: &[Person], person: &'a Person) -> &'a str {
+    let short = person.short_label();
+    let is_shared = people
+        .iter()
+        .any(|other| other.id != person.id && other.short_label() == short);
+    if is_shared { person.label() } else { short }
+}
+
+impl Conversation {
+    /// What to call someone in this conversation, such as who sent the preview.
+    pub fn label<'a>(&self, person: &'a Person) -> &'a str {
+        among(&self.people, person)
+    }
+}
+
 /// The name a group was given or, without one, its people.
 fn title(
     given: Option<String>,
@@ -174,15 +191,7 @@ fn title(
     }
     let names: Vec<&str> = match people {
         [one] => vec![one.label()],
-        // First names, unless two people have the same one.
-        _ => people
-            .iter()
-            .map(|person| {
-                let short = person.short_label();
-                let same = people.iter().filter(|p| p.short_label() == short).count();
-                if same > 1 { person.label() } else { short }
-            })
-            .collect(),
+        _ => people.iter().map(|person| among(people, person)).collect(),
     };
     match names[..] {
         // A group's address is a code, which says nothing.

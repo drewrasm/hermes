@@ -92,12 +92,19 @@ fn people_are_called_by_their_names() {
         titles(&mut world, 1, &[kim("Kim", "Lee", "Acme"), sam]),
         ["Kim & Sam", "Kim Lee"]
     );
-    let sender = world.list()[0].preview.clone().unwrap().sender;
-    assert!(matches!(sender, Sender::Person(kim) if kim.short_label() == "Kim"));
+    let sender = |world: &World| {
+        let group = world.list().remove(0);
+        let Sender::Person(person) = group.preview.clone().unwrap().sender else {
+            panic!("{group:?}")
+        };
+        group.label(&person).to_owned()
+    };
+    assert_eq!(sender(&world), "Kim");
     assert_eq!(
         titles(&mut world, 2, &[kim("Sam", "Lee", ""), sam]),
         ["Sam Lee & Sam Fox", "Sam Lee"]
     );
+    assert_eq!(sender(&world), "Sam Lee");
     assert_eq!(
         titles(&mut world, 3, &[kim("", "", "Acme"), sam]),
         ["Acme & Sam", "Acme"]

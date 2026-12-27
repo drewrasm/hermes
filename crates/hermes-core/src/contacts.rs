@@ -244,23 +244,37 @@ fn email_keys(text: &str) -> Vec<String> {
 }
 
 /// The ways a number may be written, on a card or by Messages. One with a `+`
-/// has its country code. One without may or may not, so it counts as both.
-/// American numbers are often saved without theirs.
+/// has its country code. One without may too, unless it has the length of an
+/// American number, which is often saved without its 1. Reading that as another
+/// country's could mix up two people.
 fn phone_keys(text: &str) -> Vec<String> {
     let text = text.trim();
     // Businesses have an address like `urn:biz:...`.
     if text.contains("urn:") {
         return vec![];
     }
-    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let mut digits = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if digits.len() >= MIN_PHONE_DIGITS && (c.is_alphabetic() || ",;#".contains(c)) {
+            // An extension, like `x12` or `,12`.
+            break;
+        }
+    }
     if digits.len() < MIN_PHONE_DIGITS {
         return vec![];
     }
+    let has_code = text.starts_with('+');
+    if !has_code && digits.len() == 10 {
+        return vec![format!("+1{digits}"), digits];
+    }
     let mut keys = vec![format!("+{digits}")];
-    if !text.starts_with('+') {
-        keys.push(digits);
-    } else if digits.len() == 11 && digits.starts_with('1') {
+    if digits.len() == 11 && digits.starts_with('1') {
         keys.push(digits[1..].to_owned());
+    }
+    if !has_code {
+        keys.push(digits);
     }
     keys
 }
@@ -332,6 +346,10 @@ pub(crate) mod tests {
             ("bare", "Kim", "", "", &["(555) 010-0200"]),
             ("uk", "Ada", "", "", &["+44 7700 900123"]),
             ("mail", "Lee", "", "", &["<Lee@Example.com>"]),
+            ("code", "Max", "", "", &["1 555 010 0300", "44 7700 900456"]),
+            ("ext", "Joy", "", "", &["(555) 010-0400 x12"]),
+            ("pause", "Roy", "", "", &["+1 555 010 0500,,34#"]),
+            ("austria", "Eva", "", "", &["(435) 010-0600"]),
         ]]);
         let is = |address: &str, key: &str| {
             assert_eq!(
@@ -345,8 +363,16 @@ pub(crate) mod tests {
         is("+15550100200", "bare");
         is("+447700900123", "uk");
         is("lee@example.com", "mail");
+        is("+15550100300", "code");
+        is("5550100300", "code");
+        is("+447700900456", "code");
+        is("+15550100400", "ext");
+        is("+15550100500", "pause");
+        is("+14350100600", "austria");
         for other in [
             "+5550100100",
+            "+5550100200",
+            "+4350100600",
             "+17700900123",
             "100",
             "urn:biz:5550100100",
