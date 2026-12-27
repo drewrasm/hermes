@@ -82,6 +82,11 @@ pub struct FileCounts {
     pub archived: u64,
     /// Those that are gone, or not what we saved, by reason.
     pub damaged: BTreeMap<String, u64>,
+    /// Those that were, until we put them back from their original.
+    pub repaired: u64,
+    /// Those we could have put back, but that failed, by reason. They are in
+    /// `damaged` too.
+    pub not_repaired: BTreeMap<String, u64>,
     /// Attachments whose original is the same as our copy.
     pub matching: u64,
     /// Fine: we have a copy, and the original is gone from this Mac.
@@ -165,12 +170,15 @@ impl Report {
 /// A snapshot we make is always deleted again. An error that leaves it, or a
 /// backup of it, is an [`IngestError::AfterSnapshot`].
 ///
-/// `attachment_root` is as for [`ingest::run`].
+/// `attachment_root` is as for [`ingest::run`]. `repair` replaces damaged files
+/// in the archive whose original is still here and has the hash we recorded.
+/// Nothing else is ever changed.
 pub fn run(
     archive: &Archive,
     input: &Input,
     mac: &Mac,
     attachment_root: Option<&str>,
+    repair: bool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = ingest::source_key(mac)?;
@@ -180,11 +188,11 @@ pub fn run(
     match input {
         Input::Snapshot(path) => {
             let as_of = ingest::taken_at_ms(path)?;
-            check(archive, path, &key, as_of, &root, &mut on_progress)
+            check(archive, path, &key, as_of, &root, repair, &mut on_progress)
         }
         Input::Live(db) => {
             let folder = ingest::snapshot_folder("verify", archive.folder(), &key)?;
-            run_live(archive, db, &key, &folder, &root, &mut on_progress)
+            run_live(archive, db, &key, &folder, &root, repair, &mut on_progress)
         }
     }
 }
@@ -195,6 +203,7 @@ fn run_live(
     key: &str,
     folder: &Path,
     root: &Root,
+    repair: bool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let made = ingest::make_snapshot(db, folder, on_progress)?;
@@ -206,6 +215,7 @@ fn run_live(
         key,
         made.taken_at_ms,
         root,
+        repair,
         on_progress,
     );
     let deleted = fs::remove_file(&made.path).is_ok();
@@ -237,6 +247,7 @@ fn check(
     key: &str,
     as_of_ms: i64,
     root: &Root,
+    repair: bool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let src = source::connect(snapshot).map_err(IngestError::Access)?;
@@ -278,7 +289,7 @@ fn check(
         messages,
         chats,
         attachments,
-        files: files::check(db, archive.folder(), root, &wanted, on_progress)?,
+        files: files::check(db, archive.folder(), root, &wanted, repair, on_progress)?,
         ..Report::default()
     })
 }

@@ -87,6 +87,7 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **Every file in the archive is read and hashed, and so is every original still on this Mac.** **Why**: it is the only way to know the bytes are the same. A clone shares its original's disk space, so this doesn't prove there are two physical copies. **Rejected**: comparing sizes (misses damage); checking only our own copies (misses a wrong or outdated one).
 - **Three results**: verified; verified, with files missing from this Mac; not verified. **Why**: some attachments have no file here, and nothing can be done about that on this Mac. The first two count as success. An original we can't read, or that differs from our copy, is not verified.
 - **Reasons for missing files are only what we can see** (no path, no file, empty file). Telling iCloud from expired is #28.
+- **`--repair` puts back damaged or deleted files in the archive**, only from an original whose hash is the one we recorded. **Why**: ingest doesn't look at files it has already stored, and verify has just read both. **Rejected**: ingest checking every file (makes each run slow); replacing our copy when the original differs without having grown (we can't tell which is right, so it is only reported).
 - **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Verify also doesn't save its result yet. **Later**: a table for it, once the app shows it.
 
 ### 2026-12-25: Ingest (#9)

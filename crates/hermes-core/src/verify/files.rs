@@ -2,6 +2,7 @@
 //! with ours.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -13,7 +14,7 @@ use crate::{
     archive,
     ingest::{
         IngestError, Progress, Stage,
-        files::{self, Outcome, Root},
+        files::{self, CopyError, Outcome, Root},
     },
 };
 
@@ -31,6 +32,7 @@ pub(super) fn check(
     folder: &Path,
     root: &Root,
     wanted: &[Wanted],
+    repair: bool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<FileCounts, IngestError> {
     let mut counts = FileCounts::default();
@@ -97,11 +99,12 @@ pub(super) fn check(
         progress(0);
     }
 
+    let mut damaged: HashMap<String, (PathBuf, String)> = HashMap::new();
     for (sha256, extension, size) in blobs {
         counts.archived += 1;
         let path = archive::blob_path(folder, &sha256, extension.as_deref());
         if let Err(why) = check_blob(&path, &sha256, size) {
-            *counts.damaged.entry(why).or_default() += 1;
+            damaged.insert(sha256, (path, why));
         }
         progress(size);
     }
@@ -116,7 +119,22 @@ pub(super) fn check(
         match ours {
             None => counts.not_copied += 1,
             Some((sha256, saved)) => match files::hash(&path) {
-                Ok((found, _)) if found == sha256 => counts.matching += 1,
+                Ok((found, _)) if found == sha256 => {
+                    counts.matching += 1;
+                    if repair && let Some((target, _)) = damaged.get(&sha256) {
+                        match files::restore(folder, &path, target, &sha256) {
+                            Ok(true) => {
+                                damaged.remove(&sha256);
+                                counts.repaired += 1;
+                            }
+                            // It changed just now.
+                            Ok(false) => {}
+                            Err(err) => {
+                                *counts.not_repaired.entry(reason(&err)).or_default() += 1;
+                            }
+                        }
+                    }
+                }
                 Ok(_) if superseded => counts.superseded += 1,
                 Ok((_, now)) if now > saved => counts.grown += 1,
                 Ok(_) => counts.different += 1,
@@ -129,7 +147,21 @@ pub(super) fn check(
         }
         progress(size);
     }
+    for (_, why) in damaged.into_values() {
+        *counts.damaged.entry(why).or_default() += 1;
+    }
     Ok(counts)
+}
+
+/// Why a copy failed, without the file's name.
+fn reason(err: &CopyError) -> String {
+    match err {
+        CopyError::Source(err) | CopyError::Archive(IngestError::Io(_, err)) => {
+            err.kind().to_string()
+        }
+        CopyError::Archive(IngestError::NotEnoughSpace { .. }) => "not enough disk space".into(),
+        CopyError::Archive(_) => "trouble with the archive".into(),
+    }
 }
 
 /// Whether a file in the archive is what we saved, or what is wrong with it.

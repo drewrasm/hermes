@@ -51,7 +51,7 @@ pub(crate) enum Outcome {
 
 /// Which side a copy failed on. Trouble with one attachment is noted, trouble
 /// with the archive stops the run.
-pub(super) enum CopyError {
+pub(crate) enum CopyError {
     Source(io::Error),
     Archive(IngestError),
 }
@@ -73,7 +73,7 @@ impl Files<'_> {
         report: &mut Report,
         on_progress: &mut impl FnMut(Progress),
     ) -> Result<(), IngestError> {
-        let incoming = self.prepare()?;
+        let incoming = prepare(self.folder)?;
         let mut batch = Vec::new();
         let result = self.copy_all(wanted, &incoming, &mut batch, report, on_progress);
         // Keep what was finished before the trouble.
@@ -145,15 +145,6 @@ impl Files<'_> {
             on_progress(Progress::new(Stage::Files, wanted.len(), wanted.len()));
         }
         Ok(())
-    }
-
-    /// Make the folders, and return where to put a file until we know its name.
-    fn prepare(&self) -> Result<PathBuf, IngestError> {
-        let folder = self.folder.join(archive::BLOBS_NAME);
-        make_folder(&folder)?;
-        let incoming = folder.join("incoming");
-        remove_if_there(&incoming).map_err(|err| IngestError::Io(incoming.clone(), err))?;
-        Ok(incoming)
     }
 
     /// Copy one file into place, unless we have its bytes already. Returns
@@ -313,6 +304,41 @@ pub(crate) fn find(
         return Err(Outcome::Missing("empty file"));
     }
     Ok((path, found.len()))
+}
+
+/// Make the folder for files, and return where to put one until we know its name.
+fn prepare(archive: &Path) -> Result<PathBuf, IngestError> {
+    let folder = archive.join(archive::BLOBS_NAME);
+    make_folder(&folder)?;
+    let incoming = folder.join("incoming");
+    remove_if_there(&incoming).map_err(|err| IngestError::Io(incoming.clone(), err))?;
+    Ok(incoming)
+}
+
+/// Put a file back in the archive from its original. The database already has
+/// it. Returns false, and changes nothing, if the original isn't the same any
+/// more.
+pub(crate) fn restore(
+    archive: &Path,
+    original: &Path,
+    target: &Path,
+    sha256: &str,
+) -> Result<bool, CopyError> {
+    let incoming = prepare(archive).map_err(CopyError::Archive)?;
+    let put_back = || {
+        if copy_and_hash(original, &incoming)?.0 != sha256 {
+            return Ok(false);
+        }
+        make_folder(target.parent().unwrap_or(archive)).map_err(CopyError::Archive)?;
+        fs::rename(&incoming, target)
+            // Make the drive write it out now.
+            .and_then(|()| fs::File::open(target)?.sync_all())
+            .map_err(|err| CopyError::Archive(IngestError::Io(target.to_path_buf(), err)))?;
+        Ok(true)
+    };
+    let result = put_back();
+    let _ = remove_if_there(&incoming);
+    result
 }
 
 /// The extension to keep, so Quick Look can open the file without us.
