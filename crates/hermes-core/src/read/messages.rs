@@ -493,6 +493,9 @@ fn at(parts: &mut [Part], index: i64) -> &mut Part {
 }
 
 /// Give the bubbles their files, except custom emoji, which are in the text.
+/// `emoji` has the ones there, but another device's row for the same emoji may
+/// not be matched to it, and an edit may have removed one. All files that a
+/// bubble of text names are emoji.
 fn add_files(
     db: &Connection,
     folder: &Path,
@@ -503,7 +506,12 @@ fn add_files(
         if emoji.contains(&file.id) {
             continue;
         }
+        let has_emoji = |part: &Part| {
+            let is_emoji = |run: &Run| matches!(run, Run::Emoji(Some(_)));
+            part.is_edited || part.runs.iter().any(is_emoji)
+        };
         match message.parts.iter_mut().find(|p| Some(p.index) == index) {
+            Some(part) if part.kind == PartKind::Text && has_emoji(part) => {}
             Some(part) => part.files.push(file),
             None => message.other_files.push(file),
         }

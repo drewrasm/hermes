@@ -588,12 +588,13 @@ impl Run<'_> {
             && stored
                 .as_ref()
                 .is_some_and(|stored| stored.parse_version == PARSE_VERSION);
-        // Only the parsed message says which bubble an attachment is in.
-        let healed = !self.healed.is_empty()
-            && attachments
-                .iter()
-                .filter_map(|rowid| self.attachments.get(rowid))
-                .any(|guid| self.healed.contains(guid));
+        // Only the parsed message says which bubble an attachment is in, so parse
+        // it again for one that we can read now, or that wasn't there before.
+        let mut healed = false;
+        for attachment in attachments.iter().filter_map(|id| self.attachments.get(id)) {
+            healed =
+                healed || self.healed.contains(attachment) || !self.is_linked(&guid, attachment)?;
+        }
 
         let mut written = None;
         // Which bubble each attachment is in. We need that from every device, as
@@ -677,6 +678,15 @@ impl Run<'_> {
             self.link_model(&guid)?;
         }
         Ok(())
+    }
+
+    fn is_linked(&self, message: &str, attachment: &str) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM message_attachment_raw
+                                WHERE message_guid = ?1 AND attachment_guid = ?2)",
+            )?
+            .query_row([message, attachment], |r| r.get(0))
     }
 
     fn write_raw(

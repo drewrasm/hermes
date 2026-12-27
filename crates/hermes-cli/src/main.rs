@@ -389,7 +389,9 @@ fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
     for part in &m.parts {
         // The address is printed with its title below.
         let is_address = |text: &String| m.links.iter().any(|link| link.url == text.trim());
-        print_part(&mut line, part, !part.text.as_ref().is_some_and(is_address))?;
+        let has_emoji = part.runs.iter().any(|run| matches!(run, Run::Emoji(_)));
+        let with_text = has_emoji || !part.text.as_ref().is_some_and(is_address);
+        print_part(&mut line, part, with_text)?;
     }
     let mut others = m
         .other_files

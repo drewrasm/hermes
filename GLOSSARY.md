@@ -98,7 +98,7 @@ Checked on one Mac. Details: `docs/schema.md` > Messages.
 - **A sticker placed on a bubble is not a reaction.** People can place several, and changing a reaction leaves them. **Rejected**: saving a sticker's look, such as shiny (it's only inside the image file).
 - **A message is "not delivered" if it's yours and Apple has an error for it.** Apple's "delivered" can't tell: many messages that were sent never get it. A reaction that failed isn't marked.
 - **Scheduled messages wait until one turns up.** Apple's fields for them are in the raw rows.
-- **The next ingest fills this in** for messages still in Messages. Ones that have left it wait for a re-parse, except failed messages and placed stickers, which the migration can tell from the raw row.
+- **The next ingest fills this in** for messages still in Messages. Ones that have left it wait for a re-parse, also if an older iPhone backup still has them (an older copy never replaces a newer one), except failed messages and placed stickers, which the migration can tell from the raw row.
 
 ### 2026-12-27: Messages in a conversation (#49)
 

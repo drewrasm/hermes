@@ -663,3 +663,64 @@ fn placed_stickers_are_not_reactions() {
     let part = world.sam()[0].parts[0].clone();
     assert_eq!((part.stickers.len(), part.reactions.len()), (2, 0));
 }
+
+#[test]
+fn custom_emoji_are_never_files_too() {
+    // Two alike, so the other device's can't be matched to them.
+    let mut world = World::new();
+    world.styled_message("a", 1, 10);
+    world.apple("UPDATE attachment SET emoji_image_short_description = NULL");
+    world.read(1000);
+    let theirs = crate::ingest::tests::STYLED
+        .replace(['\\', '\n', ' '], "")
+        // "ATT-EMOJI" to "PHN-EMOJI".
+        .replace("4154542d454d4f4a49", "50484e2d454d4f4a49");
+    world.body("a", &theirs);
+    world.apple("UPDATE attachment SET guid = 'PHN' || substr(guid, 4)");
+    world.try_read("name:b", 2000).unwrap();
+    let rows: i64 = world.get("SELECT COUNT(*) FROM message_attachment WHERE part_index = 0");
+    assert_eq!(rows, 4);
+    let message = world.sam().remove(0);
+    assert!(message.parts[0].files.is_empty() && message.other_files.is_empty());
+
+    // Edited out, though Apple still has the images.
+    let second = crate::ingest::tests::FIRST;
+    world.body("a", second);
+    let summary = edit_summary(1, &[(700_000_010, second)], &[]);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET date_edited = ?1, message_summary_info = ?2",
+            params![date(30), summary],
+        )
+        .unwrap();
+    world.try_read("name:b", 3000).unwrap();
+    let part = world.sam()[0].parts[0].clone();
+    assert!(part.is_edited && part.runs.is_empty() && part.files.is_empty());
+}
+
+#[test]
+fn an_emoji_whose_image_comes_later_is_filled_in() {
+    let mut world = World::new();
+    world.styled_message("a", 1, 10);
+    world.apple(
+        "CREATE TABLE later AS SELECT * FROM attachment;
+         CREATE TABLE links AS SELECT * FROM message_attachment_join;
+         DELETE FROM attachment; DELETE FROM message_attachment_join;",
+    );
+    world.read(1000);
+    let images = |world: &World| {
+        let runs = world.sam()[0].parts[0].runs.clone();
+        runs.iter()
+            .filter(|run| matches!(run, Run::Emoji(Some(_))))
+            .count()
+    };
+    assert_eq!(images(&world), 0);
+    world.apple(
+        "INSERT INTO attachment SELECT * FROM later;
+         INSERT INTO message_attachment_join SELECT * FROM links;",
+    );
+    world.read(2000);
+    assert_eq!(images(&world), 2);
+    assert!(world.sam()[0].other_files.is_empty());
+}

@@ -66,7 +66,8 @@ ALTER TABLE attachment ADD COLUMN sticker_app TEXT
 ALTER TABLE reaction ADD COLUMN is_placed INTEGER NOT NULL DEFAULT 0
     CHECK (is_placed IN (0, 1) AND (is_placed = 0 OR kind = 'sticker'));
 
--- The next ingest fills all this in for messages that are still in a source.
+-- The next ingest fills all this in for messages still in the source that
+-- supplied our copy.
 -- These two are plain in Apple's row, so messages that left get them now.
 UPDATE message SET is_failed = 1
 WHERE is_from_me = 1 AND guid IN (
