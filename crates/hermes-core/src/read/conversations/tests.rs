@@ -100,6 +100,20 @@ fn junk_is_listed_apart_and_unknown_senders_are_not() {
 }
 
 #[test]
+fn previews_are_cut_after_tidying() {
+    let mut world = World::new();
+    world.message("a", 1, 10, &format!("{}visible", " \n".repeat(300)));
+    world.message("b", 3, 20, &"é ".repeat(300));
+    world.read(1000);
+    let previews: Vec<_> = world
+        .list()
+        .into_iter()
+        .map(|c| c.preview.unwrap().content)
+        .collect();
+    assert_eq!(previews, [text(&"é ".repeat(100)), text("visible")]);
+}
+
+#[test]
 fn reactions_and_group_events_are_not_previews() {
     let mut world = World::new();
     world.message("a", 3, 10, "lunch?");

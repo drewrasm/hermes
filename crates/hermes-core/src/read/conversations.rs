@@ -14,7 +14,7 @@ use super::{Person, Reader};
 use crate::archive::ArchiveError;
 
 /// How much of a message the list gets, in characters.
-const PREVIEW_LENGTH: i64 = 200;
+const PREVIEW_LENGTH: usize = 200;
 
 /// One row of the conversation list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,14 +289,14 @@ fn latest(db: &Connection, chats: &[i64], people: &People) -> rusqlite::Result<O
     // One chat at a time, so each can use the index.
     let mut statement = db.prepare_cached(
         "SELECT message_id, sent_at_ms, is_from_me, handle_id, is_unsent,
-                substr(coalesce(text, subject), 1, ?2)
+                coalesce(text, subject)
          FROM message WHERE chat_id = ?1 AND kind = 'message'
          ORDER BY sent_at_ms DESC, message_id DESC LIMIT 1",
     )?;
     let mut newest: Option<Last> = None;
     for chat in chats {
         let last = statement
-            .query_row([*chat, PREVIEW_LENGTH], |row| {
+            .query_row([*chat], |row| {
                 Ok(Last {
                     order: (row.get(1)?, row.get(0)?),
                     preview: Preview {
@@ -331,7 +331,9 @@ fn content(db: &Connection, row: &Row<'_>) -> rusqlite::Result<PreviewContent> {
     }
     let text = row.get::<_, Option<String>>(5)?.map(|text| one_line(&text));
     if let Some(text) = text.filter(|text| !text.is_empty()) {
-        return Ok(PreviewContent::Text(text));
+        // Not cut in the query, where leading spaces would count too.
+        let start = text.chars().take(PREVIEW_LENGTH).collect();
+        return Ok(PreviewContent::Text(start));
     }
     let message: i64 = row.get(0)?;
     // An app's own files say less than that it was an app.

@@ -93,7 +93,7 @@ Checked on one Mac and one iPhone. Rules: `docs/schema.md` > Matching across dev
 - **A group without a name is called by its people**, such as "Sam, Jordan, Priya + 2 others". The library builds it, so the app and CLI match. **Rejected**: leaving it to each screen.
 - **Junk is listed apart; unknown senders are in the main list, marked.** A conversation is junk only if all its chats are. **Why**: unknown senders are often real. **Rejected**: mixing junk in; hiding both.
 - **The whole list is loaded at once.** 5,000 made-up conversations take about 0.1 s. **Rejected for now**: pages (more work for the app, and the list can shift between them).
-- **The preview and time are the last message's.** Reactions and group events don't count. Conversations without messages are left out.
+- **The preview and time are the last message's.** Reactions and group events don't count. A group with only events has no preview, and the time of the last event. Empty conversations are left out.
 
 ### 2026-12-27: Sync (#11)
 
