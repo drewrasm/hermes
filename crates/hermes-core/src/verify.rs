@@ -5,7 +5,10 @@
 //! trusting what ingest reported. What it shares with ingest is how a row is
 //! read, which guid it gets, and which of two versions of a message to keep.
 //!
-//! Attachment files aren't checked yet, only their rows.
+//! Every file in the archive is read and compared with the hash we recorded, and
+//! so is every original that is still on this Mac.
+
+mod files;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -23,6 +26,7 @@ use crate::{
     archive::Archive,
     ingest::{
         self, IngestError, Input, Mac, Progress, Stage,
+        files::Root,
         parse::Content,
         shape::{self, RawRow},
         store::{self, Rank},
@@ -71,14 +75,64 @@ impl Counts {
     }
 }
 
+/// What we found about attachment files.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FileCounts {
+    /// Files in the archive that an attachment uses, whichever source it is from.
+    pub archived: u64,
+    /// Those that are gone, or not what we saved, by reason.
+    pub damaged: BTreeMap<String, u64>,
+    /// Attachments whose original is the same as our copy.
+    pub matching: u64,
+    /// Fine: we have a copy, and the original is gone from this Mac.
+    pub only_archived: u64,
+    /// The original is here, but not in the archive.
+    pub not_copied: u64,
+    /// The original has grown: it was still downloading when we copied it.
+    pub grown: u64,
+    /// The original differs from our copy, and hasn't grown. Ingest won't
+    /// replace ours, as we can't tell which one is right.
+    pub different: u64,
+    /// Fine: an older snapshot names another file than the newer row we kept.
+    pub superseded: u64,
+    /// No file on this Mac and none in the archive, by reason. It may be in
+    /// iCloud, or expired.
+    pub missing: BTreeMap<String, u64>,
+    /// Those that may have a file we could not read, by reason.
+    pub unreadable: BTreeMap<String, u64>,
+}
+
+impl FileCounts {
+    /// Whether every file on this Mac is in the archive, and the archive's are
+    /// as we saved them.
+    pub fn is_complete(&self) -> bool {
+        self.damaged.is_empty()
+            && self.unreadable.is_empty()
+            && self.not_copied + self.grown + self.different == 0
+    }
+}
+
+/// What it comes down to. None of these mean it is safe to delete anything: the
+/// iPhone or iCloud may have more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Everything is in the archive.
+    Verified,
+    /// Everything on this Mac is, but some attachments have no file here.
+    FilesMissing,
+    /// Something isn't in the archive, or could not be checked.
+    NotVerified,
+}
+
 /// What verify found. Counts and column names only, never content.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Report {
     /// Reactions included, as in Apple's table.
     pub messages: Counts,
     pub chats: Counts,
-    /// Their rows, not their files.
+    /// Their rows. Their files are in `files`.
     pub attachments: Counts,
+    pub files: FileCounts,
     /// The snapshot we made and could not delete, if so.
     pub leftover_snapshot: Option<PathBuf>,
     /// Time Machine may have copied the snapshot we made.
@@ -90,12 +144,17 @@ impl Report {
         [&self.messages, &self.chats, &self.attachments]
     }
 
-    /// Whether every row of the source is in the archive.
-    pub fn is_complete(&self) -> bool {
-        self.tables().into_iter().all(Counts::is_complete)
+    pub fn verdict(&self) -> Verdict {
+        if !self.tables().into_iter().all(Counts::is_complete) || !self.files.is_complete() {
+            Verdict::NotVerified
+        } else if self.files.missing.is_empty() {
+            Verdict::Verified
+        } else {
+            Verdict::FilesMissing
+        }
     }
 
-    /// Whether something is wrong that a new message or edit can't explain.
+    /// Whether a row is wrong in a way that a new message or edit can't explain.
     pub fn is_unexplained(&self) -> bool {
         self.tables().into_iter().any(Counts::is_unexplained)
     }
@@ -105,23 +164,27 @@ impl Report {
 ///
 /// A snapshot we make is always deleted again. An error that leaves it, or a
 /// backup of it, is an [`IngestError::AfterSnapshot`].
+///
+/// `attachment_root` is as for [`ingest::run`].
 pub fn run(
     archive: &Archive,
     input: &Input,
     mac: &Mac,
+    attachment_root: Option<&str>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = ingest::source_key(mac)?;
+    let root = ingest::attachment_folder(attachment_root, mac)?;
     // Before spending time on a snapshot.
     last_ingest(&archive.db, &key)?;
     match input {
         Input::Snapshot(path) => {
             let as_of = ingest::taken_at_ms(path)?;
-            check(archive, path, &key, as_of, &mut on_progress)
+            check(archive, path, &key, as_of, &root, &mut on_progress)
         }
         Input::Live(db) => {
             let folder = ingest::snapshot_folder("verify", archive.folder(), &key)?;
-            run_live(archive, db, &key, &folder, &mut on_progress)
+            run_live(archive, db, &key, &folder, &root, &mut on_progress)
         }
     }
 }
@@ -131,12 +194,20 @@ fn run_live(
     db: &Path,
     key: &str,
     folder: &Path,
+    root: &Root,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let made = ingest::make_snapshot(db, folder, on_progress)?;
     // Only there if an earlier run was killed.
     ingest::remove_older_snapshots(folder, &made.path);
-    let result = check(archive, &made.path, key, made.taken_at_ms, on_progress);
+    let result = check(
+        archive,
+        &made.path,
+        key,
+        made.taken_at_ms,
+        root,
+        on_progress,
+    );
     let deleted = fs::remove_file(&made.path).is_ok();
     match result {
         Ok(mut report) => {
@@ -165,6 +236,7 @@ fn check(
     snapshot: &Path,
     key: &str,
     as_of_ms: i64,
+    root: &Root,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let src = source::connect(snapshot).map_err(IngestError::Access)?;
@@ -200,10 +272,13 @@ fn check(
         handles: handles(&src)?,
     };
     let (messages, links) = verify.messages(on_progress)?;
+    let chats = verify.chats()?;
+    let (attachments, wanted) = verify.attachments(&links)?;
     Ok(Report {
         messages,
-        chats: verify.chats()?,
-        attachments: verify.attachments(&links)?,
+        chats,
+        attachments,
+        files: files::check(db, archive.folder(), root, &wanted, on_progress)?,
         ..Report::default()
     })
 }
@@ -306,6 +381,15 @@ struct Saved {
 struct Links {
     needed: HashSet<i64>,
     unsent: HashSet<i64>,
+}
+
+/// An attachment whose file we should have.
+struct Wanted {
+    guid: String,
+    /// `None` if we can't read its row.
+    attachment: Option<Attachment>,
+    /// The archive rightly has a newer row, which names another file.
+    superseded: bool,
 }
 
 struct Verify<'a> {
@@ -499,7 +583,9 @@ impl Verify<'_> {
         Ok(counts)
     }
 
-    fn attachments(&self, links: &Links) -> Result<Counts, IngestError> {
+    /// Also returns the attachments whose files we should have.
+    fn attachments(&self, links: &Links) -> Result<(Counts, Vec<Wanted>), IngestError> {
+        let mut wanted = Vec::new();
         let highest = self.highest(&ATTACHMENT)?;
         let mut counts = Counts::default();
         let mut statement = self.src.prepare("SELECT * FROM attachment")?;
@@ -512,26 +598,37 @@ impl Verify<'_> {
                 continue;
             };
             let raw = ATTACHMENT.apple.read(row)?;
+            let parsed = match raw.problem {
+                Some(_) => None,
+                None => Attachment::from_row(row).ok(),
+            };
+            let parses = parsed.is_some();
             let Some(saved) = self.find(&ATTACHMENT, guid)? else {
                 if links.unsent.contains(&rowid) && !links.needed.contains(&rowid) {
                     counts.unsent += 1;
                 } else {
                     self.absent(&mut counts, rowid, highest);
+                    wanted.push(Wanted {
+                        guid: guid.clone(),
+                        attachment: parsed,
+                        superseded: false,
+                    });
                 }
                 continue;
             };
             let mut differs = differences(ATTACHMENT.apple, &raw, &saved);
-            let kept = !differs.is_empty()
-                && self.newer(
-                    &saved,
-                    raw.problem.is_none() && Attachment::from_row(row).is_ok(),
-                );
+            let kept = !differs.is_empty() && self.newer(&saved, parses);
+            wanted.push(Wanted {
+                guid: guid.clone(),
+                attachment: parsed,
+                superseded: kept && differs.iter().any(|name| name == "attachment.filename"),
+            });
             if kept {
                 differs.clear();
             }
             self.count(&mut counts, &ATTACHMENT, &saved, kept, differs);
         }
-        Ok(counts)
+        Ok((counts, wanted))
     }
 
     // ------------------------------------------------------------ the archive

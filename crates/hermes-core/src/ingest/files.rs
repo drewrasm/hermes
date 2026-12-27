@@ -28,7 +28,7 @@ const KEEP_FREE_BYTES: u64 = 1 << 30;
 
 /// Where the files Apple's rows point to are.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Root {
+pub(crate) enum Root {
     /// In this user's Messages folder.
     Here,
     /// In a copy of another Mac's Messages folder.
@@ -39,7 +39,7 @@ pub(super) enum Root {
 }
 
 /// What we found out about one attachment.
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     Stored {
         sha256: String,
         extension: Option<String>,
@@ -109,7 +109,7 @@ impl Files<'_> {
             let Some((stored, declared)) = known else {
                 continue;
             };
-            let outcome = match self.find(attachment, declared) {
+            let outcome = match find(self.root, attachment, declared) {
                 // An older row may name a different file. Otherwise, one that has
                 // grown was still downloading when we copied it.
                 Ok((_, size)) if stored.is_some_and(|stored| self.outdated || size <= stored) => {
@@ -154,47 +154,6 @@ impl Files<'_> {
         let incoming = folder.join("incoming");
         remove_if_there(&incoming).map_err(|err| IngestError::Io(incoming.clone(), err))?;
         Ok(incoming)
-    }
-
-    /// The path and size of an attachment's file, or why there isn't one.
-    fn find(
-        &self,
-        attachment: &Attachment,
-        declared: Option<i64>,
-    ) -> Result<(PathBuf, u64), Outcome> {
-        let root = match self.root {
-            Root::Here => None,
-            Root::In(root) => Some(root.as_str()),
-            Root::Unknown => {
-                return Err(Outcome::Unreadable("no attachment folder given".into()));
-            }
-        };
-        let path = attachment
-            .resolved_attachment_path(&Platform::macOS, Path::new(""), root)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .ok_or(Outcome::Missing("no path"))?;
-        let trouble = |err: io::Error| match err.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-                Outcome::Missing("no file at its path")
-            }
-            kind => Outcome::Unreadable(kind.to_string()),
-        };
-        if let Some(root) = root {
-            // The row could name any file on this Mac.
-            let real = path.canonicalize().map_err(trouble)?;
-            if !real.starts_with(Path::new(root).canonicalize().map_err(trouble)?) {
-                return Err(Outcome::Unreadable("outside the attachment folder".into()));
-            }
-        }
-        let found = fs::metadata(&path).map_err(trouble)?;
-        if !found.is_file() {
-            return Err(Outcome::Unreadable("not a file".into()));
-        }
-        if found.len() == 0 && declared.is_some_and(|size| size > 0) {
-            return Err(Outcome::Missing("empty file"));
-        }
-        Ok((path, found.len()))
     }
 
     /// Copy one file into place, unless we have its bytes already. Returns
@@ -315,6 +274,47 @@ impl Files<'_> {
     }
 }
 
+/// The path and size of an attachment's file, or why there isn't one.
+pub(crate) fn find(
+    root: &Root,
+    attachment: &Attachment,
+    declared: Option<i64>,
+) -> Result<(PathBuf, u64), Outcome> {
+    let root = match root {
+        Root::Here => None,
+        Root::In(root) => Some(root.as_str()),
+        Root::Unknown => {
+            return Err(Outcome::Unreadable("no attachment folder given".into()));
+        }
+    };
+    let path = attachment
+        .resolved_attachment_path(&Platform::macOS, Path::new(""), root)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or(Outcome::Missing("no path"))?;
+    let trouble = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            Outcome::Missing("no file at its path")
+        }
+        kind => Outcome::Unreadable(kind.to_string()),
+    };
+    if let Some(root) = root {
+        // The row could name any file on this Mac.
+        let real = path.canonicalize().map_err(trouble)?;
+        if !real.starts_with(Path::new(root).canonicalize().map_err(trouble)?) {
+            return Err(Outcome::Unreadable("outside the attachment folder".into()));
+        }
+    }
+    let found = fs::metadata(&path).map_err(trouble)?;
+    if !found.is_file() {
+        return Err(Outcome::Unreadable("not a file".into()));
+    }
+    if found.len() == 0 && declared.is_some_and(|size| size > 0) {
+        return Err(Outcome::Missing("empty file"));
+    }
+    Ok((path, found.len()))
+}
+
 /// The extension to keep, so Quick Look can open the file without us.
 fn extension(attachment: &Attachment) -> Option<String> {
     let from_name = || {
@@ -367,6 +367,15 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<(String, u64), CopyError> {
     let hashed = pump(&mut source.take(size), Some(&mut copy), to)?;
     rustix::fs::fsync(&copy).map_err(|err| archive(err.into()))?;
     Ok(hashed)
+}
+
+/// The SHA-256 and size of a file.
+pub(crate) fn hash(path: &Path) -> io::Result<(String, u64)> {
+    pump(&mut fs::File::open(path)?, None, path).map_err(|err| match err {
+        CopyError::Source(err) => err,
+        // There is nothing to write.
+        CopyError::Archive(err) => io::Error::other(err),
+    })
 }
 
 /// Read `from` to the end, hashing it and copying it to `into`, if given.

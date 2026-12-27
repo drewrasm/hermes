@@ -101,7 +101,7 @@ pub(crate) struct World {
     pub(crate) apple: Connection,
     pub(crate) archive: Archive,
     /// Where the fake attachment files are. Never this Mac's own.
-    root: Root,
+    pub(crate) root: Root,
 }
 
 impl World {
@@ -1211,6 +1211,9 @@ fn large_import() {
         );
     }
     let start = std::time::Instant::now();
-    assert!(world.verify(3000).is_complete());
+    assert_eq!(
+        world.verify(3000).verdict(),
+        crate::verify::Verdict::Verified
+    );
     println!("verify: {:.1?}", start.elapsed());
 }

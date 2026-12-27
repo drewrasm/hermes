@@ -7,7 +7,15 @@ impl World {
     /// Compare the fake `chat.db` as it is now with the archive.
     pub(crate) fn verify(&self, as_of: i64) -> Report {
         let path = self.dir.path().join("apple.db");
-        check(&self.archive, &path, "name:a", as_of, &mut |_| {}).unwrap()
+        check(
+            &self.archive,
+            &path,
+            "name:a",
+            as_of,
+            &self.root,
+            &mut |_| {},
+        )
+        .unwrap()
     }
 
     /// Damage the archive, or pretend that ingest got something wrong.
@@ -32,6 +40,10 @@ impl World {
             self.body("photo", TEXT_ONLY);
         }
     }
+}
+
+fn passes(report: &Report) -> bool {
+    report.verdict() != Verdict::NotVerified
 }
 
 fn differences_of(counts: &Counts) -> Vec<&str> {
@@ -68,7 +80,7 @@ fn everything_ingested_is_found() {
     // The same snapshot, a later one, and an earlier one.
     for as_of in [1000, 2000, 500] {
         let report = world.verify(as_of);
-        assert!(report.is_complete(), "{report:#?}");
+        assert!(passes(&report), "{report:#?}");
         assert!(!report.is_unexplained());
         let seen = [&report.messages, &report.chats, &report.attachments].map(|c| c.seen);
         assert_eq!(seen, [5, 3, 1]);
@@ -87,7 +99,7 @@ fn a_new_message_is_not_a_lost_one() {
     ));
 
     let report = world.verify(2000);
-    assert!(!report.is_complete() && report.is_unexplained());
+    assert!(!passes(&report) && report.is_unexplained());
     assert_eq!(
         (report.messages.not_ingested, report.messages.missing),
         (1, 1)
@@ -96,7 +108,7 @@ fn a_new_message_is_not_a_lost_one() {
     assert_eq!(world.verify(1000).messages.missing, 2);
 
     world.read(2000);
-    assert!(world.verify(2000).is_complete());
+    assert!(passes(&world.verify(2000)));
 }
 
 #[test]
@@ -117,7 +129,7 @@ fn changes_since_the_last_ingest_are_named() {
          UPDATE chat SET display_name = 'Dinner club' WHERE ROWID = 3;",
     );
     let report = world.verify(2000);
-    assert!(!report.is_complete() && !report.is_unexplained());
+    assert!(!passes(&report) && !report.is_unexplained());
     assert_eq!((report.messages.changed, report.messages.wrong), (1, 0));
     assert_eq!(
         differences_of(&report.messages),
@@ -129,7 +141,7 @@ fn changes_since_the_last_ingest_are_named() {
     assert_eq!((report.messages.changed, report.messages.wrong), (0, 1));
 
     world.read(2000);
-    assert!(world.verify(2000).is_complete());
+    assert!(passes(&world.verify(2000)));
 }
 
 #[test]
@@ -212,7 +224,7 @@ fn links_between_chats_are_checked() {
     );
     world.read(1000);
     assert_eq!(world.get::<i64>("SELECT count(*) FROM chat_link"), 1);
-    assert!(world.verify(1000).is_complete());
+    assert!(passes(&world.verify(1000)));
     world.break_archive(
         "UPDATE chat_raw SET links_json = json_remove(links_json, '$.linked_chats')",
     );
@@ -227,7 +239,7 @@ fn a_better_version_in_the_archive_is_fine() {
     let mut world = world();
     world.photo_only_unsent_then_back();
     let report = world.verify(3000);
-    assert!(report.is_complete(), "{report:#?}");
+    assert!(passes(&report), "{report:#?}");
     assert_eq!(report.messages.kept, 1);
     assert_eq!(report.attachments.unsent, 1);
 }
@@ -258,7 +270,7 @@ fn attachments_of_unsent_bubbles_are_not_missed() {
         world.read(2000);
         for as_of in [2000, 3000] {
             let report = world.verify(as_of);
-            assert!(report.is_complete(), "{parts:?}: {report:#?}");
+            assert!(passes(&report), "{parts:?}: {report:#?}");
             assert_eq!(report.attachments.unsent, 1);
         }
     }
@@ -277,7 +289,7 @@ fn a_remaining_photo_is_missed() {
         )
         .unwrap();
     world.read(1000);
-    assert!(world.verify(1000).is_complete());
+    assert!(passes(&world.verify(1000)));
     world.break_archive("DELETE FROM message_attachment_raw; DELETE FROM attachment_raw;");
     let report = world.verify(1000);
     assert_eq!(
@@ -290,7 +302,7 @@ fn a_remaining_photo_is_missed() {
     );
     // Nor is having read a newer snapshot.
     let report = world.verify(500);
-    assert!(!report.is_complete());
+    assert!(!passes(&report));
     assert_eq!(report.attachments.unsent, 0);
 }
 
@@ -310,7 +322,7 @@ fn a_photo_unsent_in_the_archive_only_is_not_missed() {
         )
         .unwrap();
     let report = world.verify(2000);
-    assert!(report.is_complete(), "{report:#?}");
+    assert!(passes(&report), "{report:#?}");
     assert_eq!((report.messages.kept, report.attachments.unsent), (1, 1));
 }
 
@@ -352,7 +364,7 @@ fn a_newer_look_does_not_excuse_the_wrong_person() {
          UPDATE message SET handle_id = 3 WHERE message_id = 1;",
     );
     let report = world.verify(500);
-    assert!(!report.is_complete());
+    assert!(!passes(&report));
     assert_eq!(
         differences_of(&report.messages),
         ["message.handle_id: person"]
@@ -388,7 +400,7 @@ fn a_row_we_do_not_understand_is_still_saved() {
     world.apple("UPDATE message SET date_read = 'yesterday' WHERE ROWID = 1;");
     world.read(1000);
     let report = world.verify(1000);
-    assert!(report.is_complete());
+    assert!(passes(&report));
     assert_eq!(report.messages.not_understood, 1);
 }
 
@@ -398,7 +410,7 @@ fn a_row_without_a_guid_does_not_pass() {
     world.apple("INSERT INTO message (date) VALUES (1); INSERT INTO attachment DEFAULT VALUES;");
     world.read(1000);
     let report = world.verify(1000);
-    assert!(!report.is_complete());
+    assert!(!passes(&report));
     assert_eq!(
         (report.messages.no_guid, report.attachments.no_guid),
         (1, 1)
@@ -416,13 +428,31 @@ fn a_live_run_never_leaves_its_snapshot() {
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("chat-20200101T000000.000Z.db"), "old").unwrap();
 
-    let report = run_live(&world.archive, &db, "name:a", &folder, &mut |_| {}).unwrap();
-    assert!(report.is_complete());
+    let report = run_live(
+        &world.archive,
+        &db,
+        "name:a",
+        &folder,
+        &world.root,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(passes(&report));
     assert_eq!(report.leftover_snapshot, None);
     assert_eq!(left(), 0);
 
     world.apple("INSERT INTO chat_message_join VALUES (1, 'not a number');");
-    assert!(run_live(&world.archive, &db, "name:a", &folder, &mut |_| {}).is_err());
+    assert!(
+        run_live(
+            &world.archive,
+            &db,
+            "name:a",
+            &folder,
+            &world.root,
+            &mut |_| {}
+        )
+        .is_err()
+    );
     assert_eq!(left(), 0);
 }
 
@@ -433,7 +463,171 @@ fn an_archive_of_another_mac_says_nothing_about_this_one() {
     let input = Input::Snapshot(world.dir.path().join("apple.db"));
     let mac = Mac::Named("b".into());
     assert!(matches!(
-        run(&world.archive, &input, &mac, |_| {}),
+        run(&world.archive, &input, &mac, None, |_| {}),
         Err(IngestError::NeverIngested)
     ));
+}
+
+fn reasons(counts: &BTreeMap<String, u64>) -> Vec<&str> {
+    counts.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn files_are_compared_with_their_originals() {
+    let mut world = World::new();
+    world.attachment("SAME", "same.png");
+    world.file("same.png", "same");
+    world.attachment("DELETED", "deleted.png");
+    let deleted = world.file("deleted.png", "deleted");
+    world.read(1000);
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified);
+    assert_eq!((report.files.archived, report.files.matching), (2, 2));
+
+    // Our copy is enough.
+    fs::remove_file(deleted).unwrap();
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified);
+    assert_eq!((report.files.matching, report.files.only_archived), (1, 1));
+
+    world.attachment("NOWHERE", "nowhere.png");
+    world.read(2000);
+    let report = world.verify(2000);
+    assert_eq!(report.verdict(), Verdict::FilesMissing);
+    assert_eq!(reasons(&report.files.missing), ["no file at its path"]);
+
+    // Downloaded since.
+    world.file("nowhere.png", "found");
+    let report = world.verify(2000);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!(report.files.not_copied, 1);
+}
+
+#[test]
+fn originals_that_changed_do_not_pass() {
+    let mut world = World::new();
+    world.attachment("ATT", "film.mov");
+    world.file("film.mov", "12345");
+    world.read(1000);
+    for (now, expected) in [("1234567", (1, 0)), ("54321", (0, 1)), ("123", (0, 1))] {
+        world.file("film.mov", now);
+        let report = world.verify(1000);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!((report.files.grown, report.files.different), expected);
+        assert!(report.files.damaged.is_empty());
+    }
+}
+
+/// Also those of messages that are only in the archive now.
+#[test]
+fn damaged_files_do_not_pass() {
+    use std::os::unix::fs::symlink;
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    let original = world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    for deleted in [false, true] {
+        if deleted {
+            world.apple("DELETE FROM attachment;");
+            world.read(2000);
+        }
+        let damage = || {
+            let report = world.verify(2000);
+            assert_eq!(report.verdict(), Verdict::NotVerified);
+            assert_eq!(report.files.matching, u64::from(!deleted));
+            reasons(&report.files.damaged).join(" ")
+        };
+        fs::write(&blob, "HELLO").unwrap();
+        assert_eq!(damage(), "wrong contents");
+        fs::write(&blob, "hell").unwrap();
+        assert_eq!(damage(), "wrong size");
+        fs::remove_file(&blob).unwrap();
+        assert_eq!(damage(), "not there");
+        symlink(&original, &blob).unwrap();
+        assert_eq!(damage(), "not a file");
+        fs::remove_file(&blob).unwrap();
+        fs::write(&blob, "hello").unwrap();
+        assert_eq!(world.verify(2000).verdict(), Verdict::Verified);
+    }
+}
+
+#[test]
+fn files_we_cannot_check_do_not_pass() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.attachment("ODD", "b.png");
+    world.apple("UPDATE attachment SET uti = x'01' WHERE guid = 'ODD';");
+    world.read(1000);
+    world.root = Root::Unknown;
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!(
+        reasons(&report.files.unreadable),
+        ["no attachment folder given", "unknown format"]
+    );
+}
+
+#[test]
+fn files_outside_the_archive_do_not_count() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let outside = world.dir.path().join("outside");
+    for folder in [
+        blob.parent().unwrap(),
+        &world.archive.folder().join("blobs"),
+    ] {
+        fs::rename(folder, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, folder).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), b"hello");
+        let report = world.verify(1000);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!(reasons(&report.files.damaged), ["in a linked folder"]);
+        fs::remove_file(folder).unwrap();
+        fs::rename(&outside, folder).unwrap();
+    }
+    assert_eq!(world.verify(1000).verdict(), Verdict::Verified);
+}
+
+/// As ingest would, which keeps the newer file.
+#[test]
+fn an_older_snapshot_may_name_another_file() {
+    let mut world = World::new();
+    world.attachment("ATT", "new.png");
+    world.file("new.png", "the new one");
+    let old = world.file("old.png", "old");
+    world.read(2000);
+    world.apple("UPDATE attachment SET filename = '~/Library/Messages/Attachments/old.png';");
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified, "{report:#?}");
+    assert_eq!(report.files.superseded, 1);
+    // A newer one that names another file is a change we missed.
+    assert_eq!(world.verify(3000).verdict(), Verdict::NotVerified);
+
+    // The same file with other contents is no older version.
+    world.apple(
+        "UPDATE attachment SET filename = '~/Library/Messages/Attachments/new.png', uti = 'x';",
+    );
+    fs::remove_file(old).unwrap();
+    world.file("new.png", "THE NEW ONE");
+    let report = world.verify(1000);
+    assert_eq!((report.attachments.kept, report.files.different), (1, 1));
+}
+
+/// Ingest stopped between deleting a file nothing uses and its row.
+#[test]
+fn a_file_nothing_uses_may_be_gone() {
+    let mut world = World::new();
+    world.read(1000);
+    world.break_archive(&format!(
+        "INSERT INTO file_blob VALUES ('{}', NULL, 5, 0)",
+        "a".repeat(64)
+    ));
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified);
+    assert_eq!(report.files.archived, 0);
 }

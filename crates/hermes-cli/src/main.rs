@@ -10,7 +10,7 @@ use hermes_core::{
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
-    verify,
+    verify::{self, Verdict},
 };
 
 /// Hermes: a private, local archive of your iMessages.
@@ -63,16 +63,21 @@ enum Command {
         #[arg(long)]
         attachment_root: Option<String>,
     },
-    /// Check that every message on this Mac is in a Hermes archive.
+    /// Check that everything in Messages on this Mac is in a Hermes archive.
     ///
-    /// Never changes what is in the archive. Attachment files aren't checked yet. Fails if
-    /// anything is missing or different.
+    /// Never changes what is in the archive. Reads every attachment file, so it can take a
+    /// while. Fails if anything on this Mac is missing from the archive or
+    /// different.
     Verify {
         /// Folder of the archive
         #[arg(long)]
         archive: PathBuf,
         #[command(flatten)]
         from: From,
+        /// Copy of the Messages folder to compare attachment files with, if the
+        /// messages are from another Mac: the folder with Attachments in it
+        #[arg(long)]
+        attachment_root: Option<String>,
     },
 }
 
@@ -118,8 +123,12 @@ fn main() -> ExitCode {
             Some((input, mac)) => run_ingest(&archive, &input, &mac, attachment_root.as_deref()),
             None => no_home(),
         },
-        Command::Verify { archive, from } => match from.resolve() {
-            Some((input, mac)) => run_verify(&archive, &input, &mac),
+        Command::Verify {
+            archive,
+            from,
+            attachment_root,
+        } => match from.resolve() {
+            Some((input, mac)) => run_verify(&archive, &input, &mac, attachment_root.as_deref()),
             None => no_home(),
         },
     }
@@ -276,7 +285,7 @@ fn warn_leftover(path: &Path) {
     );
 }
 
-fn run_verify(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
+fn run_verify(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&str>) -> ExitCode {
     let archive = match Archive::open_to_read(folder) {
         Ok(archive) => archive,
         Err(err) => {
@@ -288,7 +297,7 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
 
     let show_progress = stderr().is_terminal();
     let mut last = None;
-    let result = verify::run(&archive, input, mac, |now| {
+    let result = verify::run(&archive, input, mac, attachment_root, |now| {
         if show_progress {
             show(now, &mut last);
         }
@@ -299,10 +308,9 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
     match result {
         Ok(report) => {
             summarize_verify(&report);
-            if report.is_complete() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
+            match report.verdict() {
+                Verdict::Verified | Verdict::FilesMissing => ExitCode::SUCCESS,
+                Verdict::NotVerified => ExitCode::FAILURE,
             }
         }
         Err(err) => {
@@ -367,27 +375,66 @@ fn summarize_verify(report: &verify::Report) {
             }
         }
     }
+    summarize_files(&report.files);
     if report.snapshot_backed_up {
         warn_backed_up();
     }
     if let Some(path) = &report.leftover_snapshot {
         warn_leftover(path);
     }
-    println!("Attachment files were not checked.");
-    if report.is_complete() {
-        println!(
-            "Messages verified: everything in this Messages database is in the archive. Your iPhone or iCloud may have more, so don't \
-             delete anything yet."
-        );
-    } else {
-        println!(
-            "Not verified. Run `hermes ingest` again, then verify.{}",
+    let elsewhere = "Your iPhone or iCloud may have more, so don't delete anything yet.";
+    match report.verdict() {
+        Verdict::Verified => {
+            println!("Verified: everything in Messages on this Mac is in the archive. {elsewhere}");
+        }
+        Verdict::FilesMissing => println!(
+            "Verified, with files missing from this Mac: everything that is here is in the \
+             archive, but {} attachments have no file here. They may be in iCloud, or expired. \
+             {elsewhere}",
+            report.files.missing.values().sum::<u64>()
+        ),
+        Verdict::NotVerified => {
+            println!("Not verified. Run `hermes ingest` again, then verify.");
             if report.is_unexplained() {
-                " If it still says missing or wrong, that is a bug in Hermes."
-            } else {
-                ""
+                println!("If it still says missing or wrong, that is a bug in Hermes.");
             }
-        );
+            if !report.files.damaged.is_empty() || report.files.different > 0 {
+                println!("Ingest does not fix damaged files, or originals that differ.");
+            }
+        }
+    }
+}
+
+fn summarize_files(files: &verify::FileCounts) {
+    println!("Files in the archive checked: {}", files.archived);
+    for (why, count) in &files.damaged {
+        println!("  DAMAGED, {why}: {count}");
+    }
+    println!(
+        "Originals on this Mac that match the archive: {}",
+        files.matching
+    );
+    for (what, count) in [
+        ("only in the archive now", files.only_archived),
+        ("replaced by a newer one in the archive", files.superseded),
+        ("not copied yet", files.not_copied),
+        ("grown since they were copied", files.grown),
+        ("DIFFERENT from the archive's copy", files.different),
+    ] {
+        if count > 0 {
+            println!("  {what}: {count}");
+        }
+    }
+    for (what, reasons) in [
+        ("No file on this Mac", &files.missing),
+        ("Could not be read", &files.unreadable),
+    ] {
+        if !reasons.is_empty() {
+            println!("{what}:");
+            for (why, count) in reasons {
+                println!("  {why}: {count}");
+            }
+        }
     }
 }
 
@@ -408,9 +455,14 @@ fn show(now: Progress, last: &mut Option<(Stage, u64)>) {
         Stage::Conversations => "Grouping conversations",
         Stage::Files => "Copying attachment files",
         Stage::Checking => "Checking messages",
+        Stage::CheckingFiles => "Checking attachment files",
     };
     match now.stage {
-        Stage::Snapshot | Stage::Messages | Stage::Files | Stage::Checking => {
+        Stage::Snapshot
+        | Stage::Messages
+        | Stage::Files
+        | Stage::Checking
+        | Stage::CheckingFiles => {
             eprint!("\r{stage}: {percent}%")
         }
         _ => eprint!("\r{stage}..."),

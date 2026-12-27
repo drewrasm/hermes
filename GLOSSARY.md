@@ -65,7 +65,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
 - `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
-- `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats and attachment rows; attachment files are next (#10).
+- `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
 - No sync, read API or app yet. Those are #11 and the UI epic.
 
 Planned flow:
@@ -84,6 +84,9 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **Compares Apple's whole row, not only its guid**, plus its people, chats and attachments, and that the tables the app reads have it with the same links. **Rejected**: guids only (misses wrong content); parsing everything again (repeats the parser's own mistakes).
 - **A better version in the archive is fine**, by ingest's own rule for which one to keep. Anything else that is absent or different fails, sorted into "probably new since the last ingest" and "unexplained". If ingest read the same snapshot, everything is unexplained.
 - **A row we saved but don't understand passes**, with a count: Apple's row is safe. One without a guid can't be saved, so it fails.
+- **Every file in the archive is read and hashed, and so is every original still on this Mac.** **Why**: it is the only way to know the bytes are the same. A clone shares its original's disk space, so this doesn't prove there are two physical copies. **Rejected**: comparing sizes (misses damage); checking only our own copies (misses a wrong or outdated one).
+- **Three results**: verified; verified, with files missing from this Mac; not verified. **Why**: some attachments have no file here, and nothing can be done about that on this Mac. The first two count as success. An original we can't read, or that differs from our copy, is not verified.
+- **Reasons for missing files are only what we can see** (no path, no file, empty file). Telling iCloud from expired is #28.
 - **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Verify also doesn't save its result yet. **Later**: a table for it, once the app shows it.
 
 ### 2026-12-25: Ingest (#9)
