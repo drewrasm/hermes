@@ -5,7 +5,7 @@
 //! match could hide a missing file, so anything unclear is left unmatched.
 //! Rules: `docs/schema.md` > Matching across devices.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use imessage_database::rusqlite::{self, Transaction, params};
 
@@ -82,17 +82,25 @@ pub(super) fn save(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Pairs that are surely the same, given all the attachments one message has on
-/// two devices.
-fn pairs(a: &[&Item], b: &[&Item]) -> Vec<(i64, i64)> {
+/// What we can tell about one message's attachments on two devices.
+#[derive(Default)]
+struct Pairs {
+    /// Surely the same.
+    same: Vec<(i64, i64)>,
+    /// Something says they are the same, and something else that they aren't.
+    unclear: Vec<(i64, i64)>,
+}
+
+/// Compare all the attachments one message has on two devices.
+fn pairs(a: &[&Item], b: &[&Item]) -> Pairs {
     // A guid both devices have is one row already.
     let shared = |id: i64| a.iter().any(|x| x.id == id) && b.iter().any(|y| y.id == id);
     if let ([x], [y]) = (a, b) {
-        return if x.id != y.id && x.kind == y.kind {
-            vec![(x.id, y.id)]
-        } else {
-            vec![]
-        };
+        let mut found = Pairs::default();
+        if x.id != y.id && x.kind == y.kind {
+            found.same.push((x.id, y.id));
+        }
+        return found;
     }
     let count = |side: &[&Item], same: &dyn Fn(&Item) -> bool| {
         side.iter().filter(|item| same(item)).count()
@@ -128,19 +136,19 @@ fn pairs(a: &[&Item], b: &[&Item]) -> Vec<(i64, i64)> {
         }
     }
     // If the name says one thing and the size another, we don't know.
-    likely
+    let (same, unclear) = likely
         .iter()
-        .filter(|(x, y)| likely.iter().filter(|(p, q)| p == x || q == y).count() == 1)
-        .copied()
-        .collect()
+        .partition(|(x, y)| likely.iter().filter(|(p, q)| p == x || q == y).count() == 1);
+    Pairs { same, unclear }
 }
 
-/// Attachments put together, over all messages and sources.
+/// Attachments that may belong together, over all messages and sources.
 #[derive(Default)]
 struct Groups {
-    root: HashMap<i64, i64>,
-    /// By root: the members, and the sources they are from.
-    members: HashMap<i64, (BTreeSet<i64>, BTreeSet<i64>)>,
+    /// The sources each attachment is from.
+    sources: BTreeMap<i64, BTreeSet<i64>>,
+    same: BTreeSet<(i64, i64)>,
+    unclear: BTreeSet<(i64, i64)>,
 }
 
 impl Groups {
@@ -154,43 +162,52 @@ impl Groups {
             return;
         }
         for item in items {
-            let root = *self.root.entry(item.id).or_insert(item.id);
-            let (members, sources) = self.members.entry(root).or_default();
-            members.insert(item.id);
-            sources.insert(item.source);
+            self.sources.entry(item.id).or_default().insert(item.source);
         }
         for (index, a) in by_source.iter().enumerate() {
             for b in &by_source[index + 1..] {
-                for (x, y) in pairs(a, b) {
-                    self.join(x, y);
-                }
+                let found = pairs(a, b);
+                self.same.extend(found.same);
+                self.unclear.extend(found.unclear);
             }
         }
     }
 
-    /// Two rows of one source are two items, whatever a third source suggests.
-    fn join(&mut self, x: i64, y: i64) {
-        let (x, y) = (self.root[&x], self.root[&y]);
-        if x == y || !self.members[&x].1.is_disjoint(&self.members[&y].1) {
-            return;
-        }
-        let (keep, drop) = (x.min(y), x.max(y));
-        let (members, sources) = self.members.remove(&drop).unwrap_or_default();
-        for member in &members {
-            self.root.insert(*member, keep);
-        }
-        let kept = self.members.entry(keep).or_default();
-        kept.0.extend(members);
-        kept.1.extend(sources);
-    }
-
     /// The oldest row of its item, for every other row.
+    ///
+    /// Attachments can end up together through a third device. If anything speaks
+    /// against that, none of them match.
     fn same_as(&self) -> BTreeMap<i64, i64> {
-        self.root
+        let mut group: BTreeMap<i64, i64> = self.sources.keys().map(|id| (*id, *id)).collect();
+        let mut members: BTreeMap<i64, Vec<i64>> =
+            group.keys().map(|id| (*id, vec![*id])).collect();
+        for (x, y) in &self.same {
+            let (x, y) = (group[x], group[y]);
+            if x == y {
+                continue;
+            }
+            let moved = members.remove(&x.max(y)).unwrap_or_default();
+            for id in &moved {
+                group.insert(*id, x.min(y));
+            }
+            members.entry(x.min(y)).or_default().extend(moved);
+        }
+        let mut doubtful: BTreeSet<i64> = self
+            .unclear
             .iter()
-            .filter(|(id, root)| id != root)
-            .map(|(id, root)| (*id, *root))
-            .collect()
+            .filter(|(x, y)| group[x] == group[y])
+            .map(|(x, _)| group[x])
+            .collect();
+        // Two rows of one source are two items.
+        for (oldest, ids) in &members {
+            let mut seen = BTreeSet::new();
+            let mut sources = ids.iter().flat_map(|id| &self.sources[id]);
+            if !sources.all(|source| seen.insert(source)) {
+                doubtful.insert(*oldest);
+            }
+        }
+        group.retain(|id, oldest| id != oldest && !doubtful.contains(oldest));
+        group
     }
 }
 
@@ -316,6 +333,19 @@ mod tests {
         groups.add(&[side(1, &mac), side(2, &[(3, "image", "a", 0, None)])].concat());
         assert_eq!(groups.same_as(), [(3, 1)].into());
         groups.add(&[side(1, &mac[1..]), side(2, &[(3, "image", "b", 0, None)])].concat());
-        assert_eq!(groups.same_as(), [(3, 1)].into());
+        // It can't be both, so we don't know which.
+        assert_eq!(groups.same_as(), [].into());
+    }
+
+    #[test]
+    fn a_third_device_does_not_settle_what_is_unclear() {
+        // The phone's name says 5 and its size says 6. The old Mac's row matches
+        // both the phone's and 5 by name.
+        let phone = [(1, "image", "a", 10, None), (2, "image", "b", 20, None)];
+        let old_mac = [(3, "image", "a", 30, None), (4, "image", "z", 0, None)];
+        let mac = [(5, "image", "a", 99, None), (6, "image", "c", 10, None)];
+        assert_eq!(matched(&[&phone, &mac]), []);
+        assert_eq!(matched(&[&phone, &old_mac]), [(3, 1)]);
+        assert_eq!(matched(&[&phone, &old_mac, &mac]), []);
     }
 }

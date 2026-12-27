@@ -339,7 +339,8 @@ pub(super) fn save_conversations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
 /// Chats of different devices that have a message in common, which makes them the
 /// same chat (#37). A message that one device has in several chats doesn't say
-/// which of them it is.
+/// which of them it is. Nor does one whose chats are all on one device, which
+/// keeps them apart itself.
 fn chats_sharing_messages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(i32, i32)>> {
     let sources: i64 = tx.query_row("SELECT COUNT(*) FROM source", [], |r| r.get(0))?;
     if sources < 2 {

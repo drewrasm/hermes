@@ -888,7 +888,9 @@ impl Run<'_> {
                                         WHERE attachment_guid = ?1 AND source_id = ?2)",
                     )?
                     .query_row(params![attachment, self.source_id], |r| r.get(0))?;
-                if !ours && part.is_some_and(|part| !unsent.contains(&part)) {
+                // Not just any bubble that is left: the two may count differently.
+                let shows_one = |part: i64| part_of.values().any(|shown| *shown as i64 == part);
+                if !ours && part.is_some_and(shows_one) {
                     others.insert(attachment.clone());
                 }
             }
@@ -936,16 +938,19 @@ impl Run<'_> {
         }
         if was_written || changed > 0 {
             self.show_attachments(guid)?;
-            for (attachment, part) in part_of {
-                self.tx
-                    .prepare_cached(
-                        "UPDATE message_attachment SET part_index = ?3
-                         WHERE message_id = (SELECT message_id FROM message WHERE guid = ?1)
-                           AND attachment_id =
-                               (SELECT attachment_id FROM attachment WHERE guid = ?2)",
-                    )?
-                    .execute(params![guid, attachment, *part as i64])?;
-            }
+        }
+        // Archives from before we matched devices lack these for the copies we
+        // didn't keep. What the copy we did keep says comes first.
+        for (attachment, part) in part_of {
+            self.tx
+                .prepare_cached(
+                    "UPDATE message_attachment SET part_index = ?3
+                     WHERE message_id = (SELECT message_id FROM message WHERE guid = ?1)
+                       AND attachment_id =
+                           (SELECT attachment_id FROM attachment WHERE guid = ?2)
+                       AND (?4 OR part_index IS NULL)",
+                )?
+                .execute(params![guid, attachment, *part as i64, was_written])?;
         }
         self.unsent_attachments.extend(forget);
         Ok(changed)

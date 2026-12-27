@@ -131,7 +131,8 @@ Both are worked out again from the archive at the end of every ingest, so they n
 
 **Chats**: two chats from different devices that share a message go in one conversation, whatever their
 names and members. This adds to the crate's rules, which already join most of them. A message that one
-device has in several chats is ignored here, because it doesn't say which of them is the same.
+device has in several chats is ignored here, because it doesn't say which of them is the same. So is one
+whose chats are all on one device: if that device keeps them apart, so do we.
 
 **Attachments**: `attachment.same_as` points at the oldest row for the same item, never through a chain.
 An item is every row with the same `coalesce(same_as, attachment_id)`. Show one per item, and count it as
@@ -141,7 +142,8 @@ saved if any of its rows is `stored`. For one message on two devices, attachment
 2. they have a name, or a size, that only one attachment has on each device; or
 3. they have the same name as others, equally many on both devices, and are in the same bubble.
 
-If the name points at one and the size at another, or an attachment of the message didn't parse, nothing
+With three devices, two rows can also match through a third. If anything speaks against that, none of
+them match. If the name points at one and the size at another, or an attachment of the message didn't parse, nothing
 is matched. **Why so strict**: a wrong match could report a missing photo as saved. An absent one only shows
 a duplicate, or a missing file that we have. **Rejected**: Apple's join order (wrong for most messages with
 several attachments); the bubble alone (wrong for about 1 in 20); two rows of one device (sending a photo

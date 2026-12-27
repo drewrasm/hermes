@@ -1252,11 +1252,16 @@ fn an_attachment_on_two_devices_is_one_item() {
 /// The copy we keep names only the attachments of the device it is from.
 #[test]
 fn unsending_a_bubble_keeps_what_the_other_device_has_in_the_rest() {
-    let unsend = |part: i64| {
+    let unsend = |part: i64, seen_in: i64| {
         let mut world = World::new();
         world.photo_message();
         world.file("x/p.heic", "a photo");
         world.read(1000);
+        world
+            .archive
+            .db
+            .execute("UPDATE message_attachment SET part_index = ?1", [seen_in])
+            .unwrap();
         world.other_device();
         if part == 0 {
             world.body("photo", TEXT_ONLY);
@@ -1271,8 +1276,33 @@ fn unsending_a_bubble_keeps_what_the_other_device_has_in_the_rest() {
         world.try_read("name:b", 2000).unwrap();
         world.all("SELECT guid FROM attachment_raw ORDER BY guid")
     };
-    assert_eq!(unsend(1), ["ATT-PHOTO", "PHN-PHOTO"]);
-    assert_eq!(unsend(0), [""; 0]);
+    assert_eq!(unsend(1, 0), ["ATT-PHOTO", "PHN-PHOTO"]);
+    assert_eq!(unsend(0, 0), [""; 0]);
+    // The devices count bubbles differently, and only text is left here.
+    assert_eq!(unsend(0, 1), [""; 0]);
+}
+
+/// Archives made before devices were matched don't have them.
+#[test]
+fn bubbles_of_an_older_copy_are_filled_in() {
+    let mut world = World::new();
+    world.photo_message();
+    world.read(1000);
+    world.other_device();
+    world.try_read("name:b", 500).unwrap();
+    let bubbles = "SELECT coalesce(CAST(part_index AS TEXT), 'unknown') FROM message_attachment
+                   JOIN attachment USING (attachment_id) ORDER BY guid";
+    world
+        .archive
+        .db
+        .execute_batch(
+            "UPDATE message_attachment SET part_index = NULL WHERE attachment_id =
+                 (SELECT attachment_id FROM attachment WHERE guid = 'PHN-PHOTO')",
+        )
+        .unwrap();
+    assert_eq!(world.all(bubbles), ["0", "unknown"]);
+    world.try_read("name:b", 500).unwrap();
+    assert_eq!(world.all(bubbles), ["0", "0"]);
 }
 
 #[test]

@@ -800,4 +800,14 @@ fn a_file_saved_from_another_device_is_not_missing() {
     let report = world.verify(1000);
     assert_eq!((missing(&report), report.files.only_archived), (0, 1));
     assert_eq!(report.verdict(), Verdict::Verified);
+
+    // It has been downloaded here since. The same bytes are saved, others aren't.
+    world.file("x/p.heic", "a photo");
+    let report = world.verify(1000);
+    assert_eq!((report.files.matching, report.files.not_copied), (1, 0));
+    assert_eq!(report.verdict(), Verdict::Verified);
+    world.file("x/p.heic", "another");
+    let report = world.verify(1000);
+    assert_eq!((report.files.matching, report.files.not_copied), (0, 1));
+    assert_eq!(report.verdict(), Verdict::NotVerified);
 }
