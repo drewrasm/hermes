@@ -183,7 +183,8 @@ usually stay two people. Matching them through Contacts is #32, as are display n
 
 Old rows change, and ROWIDs differ between devices, so sync can't just read past the last ROWID.
 Mark rows `gone` only after a run that read the whole source, and only for that source.
-Every sync reads all of it (#11), so each complete run can do this.
+Every sync reads all of it (#11), so each complete run can do this, unless its snapshot is older than one
+we already read from that source (see Sources).
 
 `gone` means the row left that source, not that the user deleted it. With Messages in iCloud on, a
 device may keep only some messages locally, so don't show `gone` as "deleted".
