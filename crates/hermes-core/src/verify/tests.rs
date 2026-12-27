@@ -645,6 +645,9 @@ fn a_repair_that_fails_is_reported() {
     let mut world = World::new();
     world.attachment("ATT", "a.png");
     world.file("a.png", "hello");
+    // Two attachments, but one file.
+    world.attachment("TWIN", "b.png");
+    world.file("b.png", "hello");
     world.read(1000);
     let blob = world.blobs().remove(0);
     let folder = blob.parent().unwrap();
@@ -656,7 +659,10 @@ fn a_repair_that_fails_is_reported() {
     let report = world.check(1000, true);
     assert_eq!(report.verdict(), Verdict::NotVerified);
     assert_eq!(reasons(&report.files.damaged), ["in a linked folder"]);
-    assert_eq!(reasons(&report.files.not_repaired), ["not a directory"]);
+    assert_eq!(
+        report.files.not_repaired,
+        BTreeMap::from([("not a directory".into(), 1)])
+    );
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
@@ -740,4 +746,37 @@ fn a_file_nothing_uses_may_be_gone() {
     let report = world.verify(1000);
     assert_eq!(report.verdict(), Verdict::Verified);
     assert_eq!(report.files.archived, 0);
+}
+
+/// The file may be fine, so replacing it could lose a good copy.
+#[test]
+fn repair_leaves_what_may_be_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let mode = |mode| fs::set_permissions(&blob, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    let report = world.check(1000, true);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!(reasons(&report.files.damaged), ["permission denied"]);
+    assert_eq!(
+        reasons(&report.files.not_repaired),
+        ["it may not be damaged"]
+    );
+    assert_eq!(fs::metadata(&blob).unwrap().permissions().mode() & 0o777, 0);
+    mode(0o600);
+    assert_eq!(world.check(1000, true).verdict(), Verdict::Verified);
+
+    // A new copy can't fix our record of its size, there or not.
+    world.break_archive("UPDATE file_blob SET size_bytes = 6");
+    for _ in 0..2 {
+        let report = world.check(1000, true);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!(report.files.repaired, 0);
+        assert_eq!(reasons(&report.files.damaged), ["wrong size on record"]);
+        fs::remove_file(&blob).unwrap();
+    }
 }
