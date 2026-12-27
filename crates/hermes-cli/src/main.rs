@@ -4,12 +4,13 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use hermes_core::{
     archive::Archive,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
+    verify,
 };
 
 /// Hermes: a private, local archive of your iMessages.
@@ -55,23 +56,51 @@ enum Command {
         /// Folder for the archive: a new or empty one, or an existing archive
         #[arg(long)]
         archive: PathBuf,
-        /// Path to chat.db (default: ~/Library/Messages/chat.db)
-        #[arg(long, group = "input", requires = "source_name")]
-        db: Option<PathBuf>,
-        /// Read a snapshot made with `hermes snapshot` instead of making one.
-        /// It is not deleted. Taken to be from this Mac unless you pass
-        /// --source-name
-        #[arg(long, group = "input")]
-        snapshot: Option<PathBuf>,
-        /// A name for the Mac the messages are from, if it isn't this one. Use
-        /// the same name every time
-        #[arg(long, requires = "input", value_parser = clap::builder::NonEmptyStringValueParser::new())]
-        source_name: Option<String>,
+        #[command(flatten)]
+        from: From,
         /// Copy of the Messages folder to take attachment files from, if the
         /// messages are from another Mac: the folder with Attachments in it
         #[arg(long)]
         attachment_root: Option<String>,
     },
+    /// Check that every message on this Mac is in a Hermes archive.
+    ///
+    /// Never changes what is in the archive. Attachment files aren't checked yet. Fails if
+    /// anything is missing or different.
+    Verify {
+        /// Folder of the archive
+        #[arg(long)]
+        archive: PathBuf,
+        #[command(flatten)]
+        from: From,
+    },
+}
+
+/// Where to read messages from.
+#[derive(Args)]
+struct From {
+    /// Path to chat.db (default: ~/Library/Messages/chat.db)
+    #[arg(long, group = "input", requires = "source_name")]
+    db: Option<PathBuf>,
+    /// Read a snapshot made with `hermes snapshot` instead of making one.
+    /// It is not deleted. Taken to be from this Mac unless you pass
+    /// --source-name
+    #[arg(long, group = "input")]
+    snapshot: Option<PathBuf>,
+    /// A name for the Mac the messages are from, if it isn't this one. Use
+    /// the same name every time
+    #[arg(long, requires = "input", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    source_name: Option<String>,
+}
+
+impl From {
+    fn resolve(self) -> Option<(Input, Mac)> {
+        let input = match self.snapshot {
+            Some(snapshot) => Input::Snapshot(snapshot),
+            None => Input::Live(self.db.or_else(source::default_chat_db)?),
+        };
+        Some((input, self.source_name.map_or(Mac::This, Mac::Named)))
+    }
 }
 
 fn main() -> ExitCode {
@@ -83,23 +112,22 @@ fn main() -> ExitCode {
         Command::Snapshot { db, out } => take_snapshot(db, out),
         Command::Ingest {
             archive,
-            db,
-            snapshot,
-            source_name,
+            from,
             attachment_root,
-        } => {
-            let input = match (snapshot, db.or_else(source::default_chat_db)) {
-                (Some(snapshot), _) => Input::Snapshot(snapshot),
-                (None, Some(db)) => Input::Live(db),
-                (None, None) => {
-                    eprintln!("Could not find your home directory; pass --db <path>.");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mac = source_name.map_or(Mac::This, Mac::Named);
-            run_ingest(&archive, &input, &mac, attachment_root.as_deref())
-        }
+        } => match from.resolve() {
+            Some((input, mac)) => run_ingest(&archive, &input, &mac, attachment_root.as_deref()),
+            None => no_home(),
+        },
+        Command::Verify { archive, from } => match from.resolve() {
+            Some((input, mac)) => run_verify(&archive, &input, &mac),
+            None => no_home(),
+        },
     }
+}
+
+fn no_home() -> ExitCode {
+    eprintln!("Could not find your home directory; pass --db <path>.");
+    ExitCode::FAILURE
 }
 
 fn access_failed(err: &AccessError) {
@@ -165,14 +193,7 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
             return ExitCode::FAILURE;
         }
     };
-    println!("Archive: {}", archive.folder().display());
-    if !archive.is_private() {
-        eprintln!("Warning: other users of this Mac may be able to read this folder.");
-    }
-    match mac {
-        Mac::Named(name) => println!("Messages from: {name}"),
-        Mac::This => println!("Messages from: this Mac"),
-    }
+    introduce(&archive, mac);
 
     let show_progress = stderr().is_terminal();
     let mut last = None;
@@ -203,13 +224,7 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
                 err => eprintln!("Nothing was saved: {err}"),
             }
             if let IngestError::UnknownMac = cause {
-                match input {
-                    Input::Live(db) => eprintln!(
-                        "Give it a name with --db '{}' --source-name <name>.",
-                        db.display()
-                    ),
-                    Input::Snapshot(_) => eprintln!("Give it a name with --source-name <name>."),
-                }
+                ask_for_name(input);
             }
             if let IngestError::AfterSnapshot {
                 path,
@@ -217,17 +232,162 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
                 ..
             } = &err
             {
-                eprintln!(
-                    "The snapshot, an unencrypted copy of your messages, is still at {}. \
-                     The next successful run deletes it.",
-                    path.display()
-                );
+                if let Some(path) = path {
+                    eprintln!(
+                        "The snapshot, an unencrypted copy of your messages, is still at {}. \
+                         The next successful run deletes it.",
+                        path.display()
+                    );
+                }
                 if !excluded_from_backups {
                     warn_backed_up();
                 }
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+fn introduce(archive: &Archive, mac: &Mac) {
+    println!("Archive: {}", archive.folder().display());
+    if !archive.is_private() {
+        eprintln!("Warning: other users of this Mac may be able to read this folder.");
+    }
+    match mac {
+        Mac::Named(name) => println!("Messages from: {name}"),
+        Mac::This => println!("Messages from: this Mac"),
+    }
+}
+
+fn ask_for_name(input: &Input) {
+    match input {
+        Input::Live(db) => eprintln!(
+            "Give it a name with --db '{}' --source-name <name>.",
+            db.display()
+        ),
+        Input::Snapshot(_) => eprintln!("Give it a name with --source-name <name>."),
+    }
+}
+
+fn warn_leftover(path: &Path) {
+    eprintln!(
+        "Warning: could not delete the snapshot at {}. It is an unencrypted copy of your messages.",
+        path.display()
+    );
+}
+
+fn run_verify(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
+    let archive = match Archive::open_to_read(folder) {
+        Ok(archive) => archive,
+        Err(err) => {
+            eprintln!("Could not open the archive: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    introduce(&archive, mac);
+
+    let show_progress = stderr().is_terminal();
+    let mut last = None;
+    let result = verify::run(&archive, input, mac, |now| {
+        if show_progress {
+            show(now, &mut last);
+        }
+    });
+    if last.is_some() {
+        eprintln!();
+    }
+    match result {
+        Ok(report) => {
+            summarize_verify(&report);
+            if report.is_complete() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            let cause = match &err {
+                IngestError::AfterSnapshot { err, .. } => err,
+                err => err,
+            };
+            match cause {
+                IngestError::Access(err) => access_failed(err),
+                IngestError::NeverIngested => {
+                    eprintln!("Nothing to check: {cause}. Run `hermes ingest` first.");
+                }
+                err => eprintln!("Could not check the archive: {err}"),
+            }
+            if let IngestError::UnknownMac = cause {
+                ask_for_name(input);
+            }
+            if let IngestError::AfterSnapshot {
+                path,
+                excluded_from_backups,
+                ..
+            } = &err
+            {
+                if let Some(path) = path {
+                    warn_leftover(path);
+                }
+                if !excluded_from_backups {
+                    warn_backed_up();
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Counts and column names only: this may end up in a bug report.
+fn summarize_verify(report: &verify::Report) {
+    for (name, counts) in [
+        ("Messages and reactions", &report.messages),
+        ("Chats", &report.chats),
+        ("Attachment records", &report.attachments),
+    ] {
+        println!("{name} checked: {}", counts.seen);
+        for (what, count) in [
+            ("not ingested yet", counts.not_ingested),
+            ("MISSING from the archive", counts.missing),
+            ("changed since the last ingest", counts.changed),
+            ("WRONG in the archive", counts.wrong),
+            ("without an ID, so they can't be saved", counts.no_guid),
+            ("kept in a better or newer version", counts.kept),
+            ("removed because they were unsent", counts.unsent),
+            ("saved, but not fully understood", counts.not_understood),
+        ] {
+            if count > 0 {
+                println!("  {what}: {count}");
+            }
+        }
+        if !counts.differences.is_empty() {
+            println!("  what differs:");
+            for (what, count) in &counts.differences {
+                println!("    {what}: {count}");
+            }
+        }
+    }
+    if report.snapshot_backed_up {
+        warn_backed_up();
+    }
+    if let Some(path) = &report.leftover_snapshot {
+        warn_leftover(path);
+    }
+    println!("Attachment files were not checked.");
+    if report.is_complete() {
+        println!(
+            "Messages verified: everything in this Messages database is in the archive. Your iPhone or iCloud may have more, so don't \
+             delete anything yet."
+        );
+    } else {
+        println!(
+            "Not verified. Run `hermes ingest` again, then verify.{}",
+            if report.is_unexplained() {
+                " If it still says missing or wrong, that is a bug in Hermes."
+            } else {
+                ""
+            }
+        );
     }
 }
 
@@ -247,9 +407,12 @@ fn show(now: Progress, last: &mut Option<(Stage, u64)>) {
         Stage::Messages => "Saving messages",
         Stage::Conversations => "Grouping conversations",
         Stage::Files => "Copying attachment files",
+        Stage::Checking => "Checking messages",
     };
     match now.stage {
-        Stage::Snapshot | Stage::Messages | Stage::Files => eprint!("\r{stage}: {percent}%"),
+        Stage::Snapshot | Stage::Messages | Stage::Files | Stage::Checking => {
+            eprint!("\r{stage}: {percent}%")
+        }
         _ => eprint!("\r{stage}..."),
     }
 }
@@ -316,10 +479,7 @@ fn summarize(report: &Report) {
         warn_backed_up();
     }
     if let Some(path) = &report.leftover_snapshot {
-        eprintln!(
-            "Warning: could not delete the snapshot at {}. It is an unencrypted copy of your messages.",
-            path.display()
-        );
+        warn_leftover(path);
     }
     println!(
         "{} Your iPhone or iCloud may have more, so don't delete anything yet.",

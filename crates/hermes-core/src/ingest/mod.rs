@@ -8,11 +8,11 @@
 
 mod files;
 mod merge;
-mod parse;
-mod shape;
-mod store;
+pub(crate) mod parse;
+pub(crate) mod shape;
+pub(crate) mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -33,7 +33,7 @@ use self::files::{Files, Root};
 pub use self::shape::ShapeReport;
 use crate::{
     archive::{Archive, ArchiveError},
-    snapshot::{self, Destination, SnapshotError},
+    snapshot::{self, Destination, Snapshot, SnapshotError},
     source::{self, AccessError},
 };
 
@@ -66,6 +66,8 @@ pub enum Stage {
     Messages,
     Conversations,
     Files,
+    /// Comparing messages with the archive. Only when verifying.
+    Checking,
 }
 
 /// How far a stage has got. The unit depends on the stage: bytes for a
@@ -78,7 +80,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn new(stage: Stage, done: usize, total: usize) -> Self {
+    pub(crate) fn new(stage: Stage, done: usize, total: usize) -> Self {
         Self {
             stage,
             done: done as u64,
@@ -138,6 +140,8 @@ pub enum IngestError {
     MissingColumns(Vec<String>),
     /// Can't tell which Mac this is, so it needs a name.
     UnknownMac,
+    /// Nothing from this Mac is in the archive. Only when verifying.
+    NeverIngested,
     /// The crate could not read something.
     Source(TableError),
     Sqlite(rusqlite::Error),
@@ -151,9 +155,11 @@ pub enum IngestError {
     /// Everything but the attachment files was saved, and so were the files
     /// copied before this happened. The next run continues from there.
     Files(Box<IngestError>),
-    /// Something went wrong after we made a snapshot, which is still there.
+    /// Something went wrong after we made a snapshot, and it or a backup of it
+    /// is still there.
     AfterSnapshot {
-        path: PathBuf,
+        /// `None` if we deleted it.
+        path: Option<PathBuf>,
         /// False if Time Machine may have copied it.
         excluded_from_backups: bool,
         err: Box<IngestError>,
@@ -190,6 +196,7 @@ impl fmt::Display for IngestError {
                 names.join(", ")
             ),
             Self::UnknownMac => write!(f, "can't tell which Mac these messages are from"),
+            Self::NeverIngested => write!(f, "the archive has nothing from this Mac yet"),
             Self::Source(err) => write!(f, "can't read the messages: {err}"),
             Self::Sqlite(err) => write!(f, "database error: {err}"),
             Self::Io(path, err) => write!(f, "{}: {err}", path.display()),
@@ -212,10 +219,28 @@ impl fmt::Display for IngestError {
 
 impl std::error::Error for IngestError {}
 
+impl IngestError {
+    /// Add what is left of the snapshot we made, if anything.
+    pub(crate) fn after_snapshot(self, made: &Snapshot, deleted: bool) -> Self {
+        if deleted && made.excluded_from_backups {
+            return self;
+        }
+        Self::AfterSnapshot {
+            path: (!deleted).then(|| made.path.clone()),
+            excluded_from_backups: made.excluded_from_backups,
+            err: Box::new(self),
+        }
+    }
+}
+
 /// Where [`run`] puts the snapshots it makes, apart from those the user made.
 /// Each archive and source has its own folder, so that cleaning up after one
-/// can't take what another still needs.
-fn snapshot_folder(archive: &Path, key: &str) -> Option<PathBuf> {
+/// can't take what another still needs. `purpose` keeps ingest and verify apart.
+pub(crate) fn snapshot_folder(
+    purpose: &str,
+    archive: &Path,
+    key: &str,
+) -> Result<PathBuf, IngestError> {
     // FNV-1a, because the standard library's hash may change between versions.
     let hash = archive
         .as_os_str()
@@ -226,7 +251,12 @@ fn snapshot_folder(archive: &Path, key: &str) -> Option<PathBuf> {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    snapshot::default_folder().map(|folder| folder.join("ingest").join(format!("{hash:016x}")))
+    snapshot::default_folder()
+        .map(|folder| folder.join(purpose).join(format!("{hash:016x}")))
+        .ok_or_else(|| {
+            let err = io::Error::new(io::ErrorKind::NotFound, "no home directory");
+            IngestError::Io(PathBuf::from("~"), err)
+        })
 }
 
 /// Save everything in `input` to the archive.
@@ -254,20 +284,41 @@ pub fn run(
     };
     let db = match input {
         Input::Snapshot(path) => {
-            let as_of = snapshot::taken_at_ms(path).map_err(|err| match err.kind() {
-                io::ErrorKind::NotFound => IngestError::Access(AccessError::Missing),
-                io::ErrorKind::PermissionDenied => IngestError::Access(AccessError::Denied),
-                _ => IngestError::Io(path.clone(), err),
-            })?;
+            let as_of = taken_at_ms(path)?;
             return save(archive, path, &key, as_of, &root, &mut on_progress);
         }
         Input::Live(db) => db,
     };
-    let folder = snapshot_folder(archive.folder(), &key).ok_or_else(|| {
-        let err = io::Error::new(io::ErrorKind::NotFound, "no home directory");
-        IngestError::Io(PathBuf::from("~"), err)
-    })?;
+    let folder = snapshot_folder("ingest", archive.folder(), &key)?;
     run_live(archive, db, &key, &folder, &root, &mut on_progress)
+}
+
+/// When a snapshot the user gave us was made.
+pub(crate) fn taken_at_ms(path: &Path) -> Result<i64, IngestError> {
+    snapshot::taken_at_ms(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => IngestError::Access(AccessError::Missing),
+        io::ErrorKind::PermissionDenied => IngestError::Access(AccessError::Denied),
+        _ => IngestError::Io(path.to_path_buf(), err),
+    })
+}
+
+/// Make a snapshot in a folder only we use.
+pub(crate) fn make_snapshot(
+    db: &Path,
+    folder: &Path,
+    on_progress: &mut impl FnMut(Progress),
+) -> Result<Snapshot, IngestError> {
+    snapshot::create(db, &Destination::Folder(folder.to_path_buf()), |now| {
+        on_progress(Progress {
+            stage: Stage::Snapshot,
+            done: now.copied_bytes,
+            total: now.total_bytes,
+        });
+    })
+    .map_err(|err| match err {
+        SnapshotError::Access(err) => IngestError::Access(err),
+        err => IngestError::Snapshot(err),
+    })
 }
 
 fn run_live(
@@ -278,17 +329,7 @@ fn run_live(
     root: &Root,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
-    let made = snapshot::create(db, &Destination::Folder(folder.to_path_buf()), |now| {
-        on_progress(Progress {
-            stage: Stage::Snapshot,
-            done: now.copied_bytes,
-            total: now.total_bytes,
-        });
-    })
-    .map_err(|err| match err {
-        SnapshotError::Access(err) => IngestError::Access(err),
-        err => IngestError::Snapshot(err),
-    })?;
+    let made = make_snapshot(db, folder, on_progress)?;
     let result = save(
         archive,
         &made.path,
@@ -297,11 +338,6 @@ fn run_live(
         root,
         on_progress,
     );
-    let after_snapshot = |err| IngestError::AfterSnapshot {
-        path: made.path.clone(),
-        excluded_from_backups: made.excluded_from_backups,
-        err: Box::new(err),
-    };
     match result {
         Ok(mut report) => {
             report.snapshot_backed_up = !made.excluded_from_backups;
@@ -316,18 +352,16 @@ fn run_live(
         // the drive may be full.
         Err(err @ IngestError::Files(_)) => {
             remove_older_snapshots(folder, &made.path);
-            match fs::remove_file(&made.path) {
-                Ok(()) => Err(err),
-                Err(_) => Err(after_snapshot(err)),
-            }
+            let deleted = fs::remove_file(&made.path).is_ok();
+            Err(err.after_snapshot(&made, deleted))
         }
-        Err(err) => Err(after_snapshot(err)),
+        Err(err) => Err(err.after_snapshot(&made, false)),
     }
 }
 
 /// Remove finished snapshots of earlier runs from the folder only we use.
 /// Best effort: a later run will try again.
-fn remove_older_snapshots(folder: &Path, newest: &Path) {
+pub(crate) fn remove_older_snapshots(folder: &Path, newest: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
@@ -545,7 +579,7 @@ fn now_ms() -> i64 {
 }
 
 /// What tells one Mac from another in the `source` table.
-fn source_key(mac: &Mac) -> Result<String, IngestError> {
+pub(crate) fn source_key(mac: &Mac) -> Result<String, IngestError> {
     match mac {
         Mac::Named(name) => Ok(format!("name:{}", name.trim())),
         Mac::This => hardware_id()

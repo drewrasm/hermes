@@ -23,8 +23,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7). A full, unencrypted copy of the messages, so it is kept only as long as needed.
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
 - **Sync**: snapshot plus ingest of only what changed since last time. Runs in the background (#11).
-- **Verify**: proving every message and attachment in the source is in the archive (#10).
-- **Safe to free up**: what Hermes tells the user only after verify passes with nothing missing. Never shown while iCloud-only items are missing (#28).
+- **Verify**: proving every message and attachment in the source is in the archive (#10). It says nothing about what is only on an iPhone or in iCloud.
+- **Safe to free up**: what Hermes tells the user only after verify passes with nothing missing, and the iPhone was compared too (#38). Never shown while iCloud-only items are missing (#28). `hermes verify` never says it.
 - **Doctor**: diagnostics about the source and archive, such as access and counts (`hermes doctor`).
 
 ### Apple's data
@@ -65,7 +65,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
 - `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
-- No verify, sync, read API or app yet. Those are #10, #11 and the UI epic.
+- `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats and attachment rows; attachment files are next (#10).
+- No sync, read API or app yet. Those are #11 and the UI epic.
 
 Planned flow:
 
@@ -76,6 +77,14 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-27: Verify (#10)
+
+- **Compares with a fresh snapshot**, always deleted afterwards, or one passed with `--snapshot`, never deleted. **Why**: it checks the messages as they are now. Giving ingest and verify the same file makes the comparison exact. **Rejected**: keeping ingest's snapshot (a full copy of the messages, and an older moment); running ingest first (a check shouldn't change what it checks).
+- **Compares Apple's whole row, not only its guid**, plus its people, chats and attachments, and that the tables the app reads have it with the same links. **Rejected**: guids only (misses wrong content); parsing everything again (repeats the parser's own mistakes).
+- **A better version in the archive is fine**, by ingest's own rule for which one to keep. Anything else that is absent or different fails, sorted into "probably new since the last ingest" and "unexplained". If ingest read the same snapshot, everything is unexplained.
+- **A row we saved but don't understand passes**, with a count: Apple's row is safe. One without a guid can't be saved, so it fails.
+- **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Verify also doesn't save its result yet. **Later**: a table for it, once the app shows it.
 
 ### 2026-12-25: Ingest (#9)
 

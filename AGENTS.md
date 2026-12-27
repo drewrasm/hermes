@@ -31,6 +31,7 @@ cargo clippy --all-targets -- -D warnings
 cargo run -p hermes-cli -- doctor     # can we read chat.db?
 cargo run -p hermes-cli -- snapshot   # copy chat.db (real messages: delete it after)
 cargo run -p hermes-cli -- ingest --archive <folder>   # copy messages and attachments to an archive (real messages)
+cargo run -p hermes-cli -- verify --archive <folder>   # check that everything is in the archive
 ```
 
 Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.
@@ -38,7 +39,7 @@ Reading `chat.db` needs Full Disk Access for whatever runs the command (terminal
 ## Layout
 
 ```
-crates/hermes-core/   all logic (source access, diagnostics, schema, snapshot, archive, ingest today; read API next)
+crates/hermes-core/   all logic (source access, diagnostics, schema, snapshot, archive, ingest, verify today; read API next)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
 docs/schema.md        Hermes database design
 GLOSSARY.md           terms, current behavior, decisions

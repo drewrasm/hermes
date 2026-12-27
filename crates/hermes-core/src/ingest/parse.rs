@@ -21,7 +21,7 @@ use imessage_database::{
 };
 
 /// A message, ready for our tables.
-pub(super) struct Parsed {
+pub(crate) struct Parsed {
     pub sent_at_ms: i64,
     pub delivered_at_ms: Option<i64>,
     pub read_at_ms: Option<i64>,
@@ -32,12 +32,12 @@ pub(super) struct Parsed {
     pub content: Content,
 }
 
-pub(super) enum Content {
+pub(crate) enum Content {
     Reaction(Reaction),
     Message(Box<Body>),
 }
 
-pub(super) struct Reaction {
+pub(crate) struct Reaction {
     pub target_guid: String,
     pub target_part: i64,
     pub kind: &'static str,
@@ -45,7 +45,7 @@ pub(super) struct Reaction {
     pub is_removal: bool,
 }
 
-pub(super) struct Body {
+pub(crate) struct Body {
     pub kind: &'static str,
     pub text: Option<String>,
     pub subject: Option<String>,
@@ -59,7 +59,7 @@ pub(super) struct Body {
     pub links: Vec<Link>,
 }
 
-pub(super) struct Part {
+pub(crate) struct Part {
     pub kind: &'static str,
     pub text: Option<String>,
     pub is_edited: bool,
@@ -67,13 +67,13 @@ pub(super) struct Part {
     pub attachment_guids: Vec<String>,
 }
 
-pub(super) struct Revision {
+pub(crate) struct Revision {
     pub edited_at_ms: Option<i64>,
     pub text: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Link {
+pub(crate) struct Link {
     pub url: String,
     pub host: Option<String>,
     pub title: Option<String>,
@@ -125,7 +125,7 @@ fn clean(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-pub(super) fn parse(src: &Connection, message: &Message) -> Result<Parsed, String> {
+pub(crate) fn parse(src: &Connection, message: &Message) -> Result<Parsed, String> {
     let content = match reaction(message) {
         Some(reaction) => Content::Reaction(reaction),
         None => Content::Message(Box::new(body(src, message)?)),

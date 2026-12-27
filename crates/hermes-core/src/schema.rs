@@ -4,6 +4,12 @@
 //! `migrations/NNNN_*.sql`; this module applies it in order and tracks the
 //! version in SQLite's `user_version`. Ingest (#9) is not here.
 
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+
 use imessage_database::rusqlite::{self, Connection, TransactionBehavior};
 
 /// Ordered, forward-only migrations. Entry `i` takes the database from
@@ -21,11 +27,15 @@ pub const APPLICATION_ID: i64 = 0x4852_4D53;
 #[derive(Debug)]
 pub enum SchemaError {
     Sqlite(rusqlite::Error),
+    Io(io::Error),
     /// The file was written by a newer Hermes. Don't touch it.
     NewerThanSupported {
         found: i64,
         supported: i64,
     },
+    /// Made by an older Hermes, or never finished. Only when we may not
+    /// upgrade it.
+    OutOfDate,
     /// A SQLite database that isn't a Hermes archive, such as `chat.db`.
     NotHermes,
 }
@@ -40,9 +50,14 @@ impl std::fmt::Display for SchemaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sqlite(err) => write!(f, "database error: {err}"),
+            Self::Io(err) => write!(f, "{err}"),
             Self::NewerThanSupported { found, supported } => write!(
                 f,
                 "archive is schema version {found}, this Hermes only knows up to {supported}"
+            ),
+            Self::OutOfDate => write!(
+                f,
+                "this archive needs an update first, which `hermes ingest` does"
             ),
             Self::NotHermes => write!(f, "this database is not a Hermes archive"),
         }
@@ -53,6 +68,7 @@ impl std::error::Error for SchemaError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(err) => Some(err),
+            Self::Io(err) => Some(err),
             _ => None,
         }
     }
@@ -93,6 +109,37 @@ fn check(conn: &Connection) -> Result<i64, SchemaError> {
     }
 
     Ok(found)
+}
+
+/// Check that a file is a Hermes archive from its first bytes alone. SQLite may
+/// have to finish or undo an interrupted write before it can read a file, which
+/// we may only let it do to our own.
+pub(crate) fn check_header(path: &Path) -> Result<(), SchemaError> {
+    // https://www.sqlite.org/fileformat.html#the_database_header
+    const LENGTH: u64 = 100;
+    const APPLICATION_ID_AT: usize = 68;
+    let mut header = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(LENGTH).read_to_end(&mut header))
+        .map_err(SchemaError::Io)?;
+    if header.is_empty() {
+        return Err(SchemaError::OutOfDate);
+    }
+    let id = header.get(APPLICATION_ID_AT..APPLICATION_ID_AT + 4);
+    if !header.starts_with(b"SQLite format 3\0")
+        || id != Some(&(APPLICATION_ID as u32).to_be_bytes()[..])
+    {
+        return Err(SchemaError::NotHermes);
+    }
+    Ok(())
+}
+
+/// Check that a database can be read as it is, without upgrading it.
+pub(crate) fn require_current(conn: &Connection) -> Result<(), SchemaError> {
+    if check(conn)? < SCHEMA_VERSION {
+        return Err(SchemaError::OutOfDate);
+    }
+    Ok(())
 }
 
 /// Bring the database up to [`SCHEMA_VERSION`].
