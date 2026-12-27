@@ -5,7 +5,7 @@ Design for [#8](https://github.com/drewrasm/hermes/issues/8), agreed table by ta
 `crates/hermes-core/src/schema.rs` with made-up rows only. [`GLOSSARY.md`](../GLOSSARY.md) has the
 short version of each decision.
 
-Ingest (#9) is built, and verify (#10) except for attachment files. Sync (#11) isn't yet. Rules marked **ingest** below are kept by code; the schema alone doesn't enforce
+Ingest (#9) and verify (#10) are built. Sync (#11) isn't yet. Rules marked **ingest** below are kept by code; the schema alone doesn't enforce
 them.
 
 ## Two layers

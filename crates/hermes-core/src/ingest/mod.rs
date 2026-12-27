@@ -6,7 +6,7 @@
 //!
 //! The rules for combining sources and runs are in `docs/schema.md` > Sources.
 
-mod files;
+pub(crate) mod files;
 mod merge;
 pub(crate) mod parse;
 pub(crate) mod shape;
@@ -68,6 +68,9 @@ pub enum Stage {
     Files,
     /// Comparing messages with the archive. Only when verifying.
     Checking,
+    /// Reading attachment files, in the archive and on this Mac, in bytes. Only
+    /// when verifying.
+    CheckingFiles,
 }
 
 /// How far a stage has got. The unit depends on the stage: bytes for a
@@ -274,14 +277,7 @@ pub fn run(
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = source_key(mac)?;
-    let root = match (attachment_root, mac) {
-        (Some(root), _) if !Path::new(root).join("Attachments").is_dir() => {
-            return Err(IngestError::NoAttachments(root.into()));
-        }
-        (Some(root), _) => Root::In(root.trim_end_matches('/').to_owned()),
-        (None, Mac::This) => Root::Here,
-        (None, Mac::Named(_)) => Root::Unknown,
-    };
+    let root = attachment_folder(attachment_root, mac)?;
     let db = match input {
         Input::Snapshot(path) => {
             let as_of = taken_at_ms(path)?;
@@ -291,6 +287,18 @@ pub fn run(
     };
     let folder = snapshot_folder("ingest", archive.folder(), &key)?;
     run_live(archive, db, &key, &folder, &root, &mut on_progress)
+}
+
+/// Where to look for the files of a Mac's attachments.
+pub(crate) fn attachment_folder(given: Option<&str>, mac: &Mac) -> Result<Root, IngestError> {
+    match (given, mac) {
+        (Some(root), _) if !Path::new(root).join("Attachments").is_dir() => {
+            Err(IngestError::NoAttachments(root.into()))
+        }
+        (Some(root), _) => Ok(Root::In(root.trim_end_matches('/').to_owned())),
+        (None, Mac::This) => Ok(Root::Here),
+        (None, Mac::Named(_)) => Ok(Root::Unknown),
+    }
 }
 
 /// When a snapshot the user gave us was made.
