@@ -6,16 +6,16 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use hermes_core::{
     archive::Archive,
     contacts,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     iphone::{self, BackupError, BackupInfo, Unlocked},
     read::{
-        self, Conversation, Event, File, FileKind, FileState, Kind, Message, MessageKind, Page,
-        Part, PartKind, Person, Place, PreviewContent, ReactionKind, Reader, Run, Section, Sender,
-        Start, StickerSource, Words,
+        self, By, Conversation, Event, File, FileKind, FileState, Filters, Has, Hit, Kind, Message,
+        MessageKind, Page, Part, PartKind, Person, Piece, Place, PreviewContent, ReactionKind,
+        Reader, Results, Run, Search, Section, Sender, Sort, Start, StickerSource, Tab, Words,
     },
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
@@ -148,6 +148,109 @@ enum Query {
         #[arg(long)]
         files: bool,
     },
+    /// Find messages, people and groups.
+    Search(SearchArgs),
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// What to look for. The last word can be unfinished. Put words in quotes
+    /// to find them side by side: '"lake house"'
+    text: Vec<String>,
+    /// Folder of the archive
+    #[arg(long)]
+    archive: PathBuf,
+    /// Only messages from `me`, or from the person with this id (from
+    /// `--tab people`)
+    #[arg(long, value_parser = parse_by)]
+    from: Option<By>,
+    /// Only this conversation, by its id in `hermes query conversations`
+    #[arg(long)]
+    conversation: Option<i64>,
+    /// Only from this day on, like 2024-05-31
+    #[arg(long, value_parser = parse_day)]
+    since: Option<i64>,
+    /// Only up to and including this day
+    #[arg(long, value_parser = parse_last_day)]
+    until: Option<i64>,
+    /// Only messages with one of these. A video counts as a photo
+    #[arg(long, value_enum)]
+    has: Option<HasArg>,
+    /// Show only one kind of result
+    #[arg(long, value_enum, default_value_t = TabArg::All)]
+    tab: TabArg,
+    /// Show the newest first, not the best match
+    #[arg(long)]
+    newest: bool,
+    /// Search junk too
+    #[arg(long)]
+    junk: bool,
+    /// How many conversations to show
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..))]
+    conversations: u16,
+    /// How many results to show from each conversation
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    each: u16,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HasArg {
+    Photo,
+    Link,
+    File,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TabArg {
+    All,
+    Messages,
+    Photos,
+    Links,
+    People,
+}
+
+impl SearchArgs {
+    fn resolve(&self) -> Search {
+        Search {
+            text: self.text.join(" "),
+            filters: Filters {
+                by: self.from,
+                place: self.conversation.map(Place::Conversation),
+                from_ms: self.since,
+                until_ms: self.until,
+                has: self.has.map(|has| match has {
+                    HasArg::Photo => Has::Photo,
+                    HasArg::Link => Has::Link,
+                    HasArg::File => Has::File,
+                }),
+            },
+            tab: match self.tab {
+                TabArg::All => Tab::All,
+                TabArg::Messages => Tab::Messages,
+                TabArg::Photos => Tab::Photos,
+                TabArg::Links => Tab::Links,
+                TabArg::People => Tab::People,
+            },
+            sort: if self.newest {
+                Sort::Newest
+            } else {
+                Sort::BestMatch
+            },
+            with_junk: self.junk,
+            conversations: self.conversations.into(),
+            each: self.each.into(),
+        }
+    }
+}
+
+fn parse_by(by: &str) -> Result<By, &'static str> {
+    match by {
+        "me" => Ok(By::Me),
+        id => id
+            .parse()
+            .map(By::Person)
+            .map_err(|_| "expected `me` or a person's id"),
+    }
 }
 
 /// Which messages to show. Without any of these, the latest.
@@ -181,6 +284,10 @@ impl StartArgs {
 
 fn parse_day(day: &str) -> Result<i64, &'static str> {
     read::start_of_day(day).ok_or("expected a date like 2024-05-31")
+}
+
+fn parse_last_day(day: &str) -> Result<i64, &'static str> {
+    read::end_of_day(day).ok_or("expected a date like 2024-05-31")
 }
 
 /// Where to read messages from.
@@ -262,6 +369,9 @@ fn main() -> ExitCode {
             let place = conversation.map_or(Place::NoConversation, Place::Conversation);
             list_messages(&archive, place, start.resolve(), limit.into())
         }
+        Command::Query {
+            what: Query::Search(args),
+        } => search(&args.archive, &args.resolve()),
     }
 }
 
@@ -283,6 +393,95 @@ fn list_conversations(folder: &Path, junk: bool) -> ExitCode {
         list.iter()
             .try_for_each(|c| print_conversation(&mut out, c)),
     )
+}
+
+fn search(folder: &Path, search: &Search) -> ExitCode {
+    let results = match Reader::open(folder).and_then(|reader| reader.search(search)) {
+        Ok(results) => results,
+        Err(err) => {
+            eprintln!("Could not read the archive: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let counts = results.counts;
+    eprintln!(
+        "{} found: {} messages, {} photos, {} links, {} people and groups",
+        counts.all(),
+        counts.messages,
+        counts.photos,
+        counts.links,
+        counts.people
+    );
+    if results.left_out_junk > 0 {
+        eprintln!("Also {} in junk (see --junk)", results.left_out_junk);
+    }
+    printed(print_results(&mut stdout().lock(), search.tab, &results))
+}
+
+fn print_results(out: &mut impl Write, tab: Tab, results: &Results) -> io::Result<()> {
+    if matches!(tab, Tab::All | Tab::People) {
+        for person in &results.people {
+            let addresses = person.addresses.join(", ");
+            let line = format!("person {}  {} ({addresses})", person.id, person.label());
+            writeln!(out, "{}", printable(&line))?;
+        }
+        for group in &results.named_groups {
+            write!(out, "conversation ")?;
+            print_conversation(out, group)?;
+        }
+    }
+    for group in &results.groups {
+        let title = match &group.conversation {
+            Some(c) => format!("{} (conversation {})", c.title, c.id),
+            None => "No conversation".into(),
+        };
+        writeln!(out, "\n{}: {} found", printable(&title), group.hit_count)?;
+        for hit in &group.hits {
+            print_hit(out, group.conversation.as_ref(), hit)?;
+        }
+    }
+    let more = results.conversation_count - results.groups.len() as u64;
+    if more > 0 {
+        writeln!(out, "\nAlso in {more} more conversations")?;
+    }
+    Ok(())
+}
+
+fn print_hit(out: &mut impl Write, place: Option<&Conversation>, hit: &Hit) -> io::Result<()> {
+    let sender = match (&hit.sender, place) {
+        (Sender::Person(person), Some(place)) => place.label(person).into(),
+        (sender, _) => name(sender),
+    };
+    let mut what = Vec::new();
+    if !hit.text.is_empty() {
+        what.push(highlighted(&hit.text));
+    }
+    if let Some(found) = &hit.file {
+        what.push(format!("<file: {}>", highlighted(&found.name)));
+    }
+    if let Some(found) = &hit.link {
+        what.push(format!(
+            "<{} {}>",
+            found.link.url,
+            highlighted(&found.title)
+        ));
+    }
+    if what.is_empty() {
+        what.push(describe_content(&hit.content).into());
+    }
+    let time = ingest::format_time(hit.sent_at_ms);
+    let line = format!("{sender}: {}", what.join(" "));
+    writeln!(out, "{:>7}  {time}  {}", hit.message_id, printable(&line))
+}
+
+fn highlighted(pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .map(|piece| match piece.is_match {
+            true => format!("[{}]", piece.text),
+            false => piece.text.clone(),
+        })
+        .collect()
 }
 
 fn printed(result: io::Result<()>) -> ExitCode {

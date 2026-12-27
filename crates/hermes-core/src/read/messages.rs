@@ -612,7 +612,7 @@ fn add_reply_counts(db: &Connection, message: &mut Message) -> rusqlite::Result<
     Ok(())
 }
 
-fn links(db: &Connection, message: i64) -> rusqlite::Result<Vec<Link>> {
+pub(super) fn links(db: &Connection, message: i64) -> rusqlite::Result<Vec<Link>> {
     db.prepare_cached(
         "SELECT url, host, title FROM message_link WHERE message_id = ?1 ORDER BY position",
     )?
@@ -658,7 +658,17 @@ fn reply_to(
 
 /// When a day like `2024-05-31` starts on this Mac, for [`Start::Date`].
 pub fn start_of_day(day: &str) -> Option<i64> {
+    start(NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?)
+}
+
+/// When the day after it starts.
+pub fn end_of_day(day: &str) -> Option<i64> {
     let day = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    // A place that moves across the date line can skip a whole day.
+    day.iter_days().skip(1).take(3).find_map(start)
+}
+
+fn start(day: NaiveDate) -> Option<i64> {
     // In a few places the clock skips midnight once a year.
     (0..3)
         .filter_map(|hour| day.and_hms_opt(hour, 0, 0))

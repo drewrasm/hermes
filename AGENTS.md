@@ -36,6 +36,7 @@ cargo run -p hermes-cli -- verify --archive <folder>   # check that everything i
 cargo run -p hermes-cli -- query conversations --archive <folder>   # list conversations (prints real messages)
 cargo run -p hermes-cli -- query messages --archive <folder> --conversation <id>   # show its messages (prints real messages)
 cargo run -p hermes-cli -- query health --archive <folder>   # last saves, space used and problems (--files lists real file names)
+cargo run -p hermes-cli -- query search --archive <folder> <words>   # find messages and people (prints real messages)
 ```
 
 Reading `chat.db` or an iPhone backup needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.

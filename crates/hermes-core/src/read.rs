@@ -8,6 +8,7 @@ mod files;
 mod health;
 mod messages;
 mod runs;
+mod search;
 
 use std::path::{Path, PathBuf};
 
@@ -23,9 +24,12 @@ pub use health::{
 };
 pub use messages::{
     Event, Link, Message, MessageKind, Page, Part, PartKind, Place, PlacedSticker, Quote, Reaction,
-    ReactionKind, ReplyTo, Revision, Start, start_of_day,
+    ReactionKind, ReplyTo, Revision, Start, end_of_day, start_of_day,
 };
 pub use runs::{Mention, Run, Words};
+pub use search::{
+    By, Counts, Filters, FoundFile, FoundLink, Group, Has, Hit, Piece, Results, Search, Sort, Tab,
+};
 
 /// An archive opened to show what is in it. Several can be open at once, also
 /// while another Hermes writes: each call sees the last finished save.
