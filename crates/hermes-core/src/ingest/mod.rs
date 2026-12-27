@@ -33,7 +33,7 @@ use imessage_database::{
 use self::files::{Files, Root};
 pub use self::shape::ShapeReport;
 use crate::{
-    archive::{Archive, ArchiveError},
+    archive::{self, Archive, ArchiveError},
     snapshot::{self, Destination, Snapshot, SnapshotError},
     source::{self, AccessError},
 };
@@ -446,6 +446,10 @@ fn save(
             return Err(err);
         }
     };
+
+    // Unsent text is gone from the database, but not yet from its `-wal` file.
+    // If a reader is in the way, closing the archive tries again.
+    let _ = archive::empty_wal(db);
 
     let mut files = Files {
         db: &mut *db,

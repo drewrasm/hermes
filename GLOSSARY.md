@@ -66,7 +66,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
 - `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
-- No sync, read API or app yet. Those are #11 and the UI epic.
+- `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations; `hermes query conversations --archive <folder>` prints them. The rest is #2.
+- No sync or app yet. Those are #45 and the UI epic.
 
 Planned flow:
 
@@ -85,6 +86,14 @@ Checked on one Mac and one iPhone. Rules: `docs/schema.md` > Matching across dev
 - **Chats that share a message are one conversation.** **Why**: message guids match across devices, chat guids don't. The crate's rules already join chats with the same people; this adds groups whose name or members differ.
 - **Attachments match within a message, by a unique name or size**, or when each device has only one. **Why**: a wrong match could report a missing photo as saved, so anything unclear stays unmatched. **Rejected**: position (wrong for most messages with several); bubble alone (wrong for about 1 in 20).
 - **An attachment is saved if we have the file from any device.**
+
+### 2026-12-27: Conversation list (#48)
+
+- **Readers don't lock the archive, and the database uses WAL mode.** Details: `docs/schema.md` > Reading while writing. **Why**: the app can stay open while a sync runs. **Rejected**: opening the archive briefly for each query (the app would stall during a long sync).
+- **A group without a name is called by its people**, such as "Sam, Jordan, Priya + 2 others". The library builds it, so the app and CLI match. **Rejected**: leaving it to each screen.
+- **Junk is listed apart; unknown senders are in the main list, marked.** A conversation is junk only if all its chats are. **Why**: unknown senders are often real. **Rejected**: mixing junk in; hiding both.
+- **The whole list is loaded at once.** 5,000 made-up conversations take about 0.1 s. **Rejected for now**: pages (more work for the app, and the list can shift between them).
+- **The preview and time are the last message's.** Reactions and group events don't count. Conversations without messages are left out.
 
 ### 2026-12-27: Sync (#11)
 

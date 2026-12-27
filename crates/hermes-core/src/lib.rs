@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod ingest;
+pub mod read;
 pub mod schema;
 pub mod snapshot;
 pub mod source;

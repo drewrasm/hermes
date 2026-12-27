@@ -28,12 +28,14 @@ pub(crate) fn blob_path(folder: &Path, sha256: &str, extension: Option<&str>) ->
     }
 }
 
-/// An open archive. Only one can be open for writing at a time.
+/// An open archive. Only one can be open for writing at a time. To show what is
+/// in it while another Hermes may be writing, use [`crate::read::Reader`].
 #[derive(Debug)]
 pub struct Archive {
     pub(crate) db: Connection,
     folder: PathBuf,
     private: bool,
+    writes: bool,
     /// The folder, locked for as long as this is open.
     _lock: fs::File,
 }
@@ -140,45 +142,34 @@ impl Archive {
         }
         let mut db = open_database(&folder, locked)?;
         schema::migrate(&mut db)?;
+        set_journal(&db, locked).map_err(|err| busy_or(&folder, err))?;
 
         // Only once we know it's ours. Drives formatted for Windows have no
         // permissions to set, so look at the result instead of trusting it.
         let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o700));
-        Self::opened(db, folder, lock)
+        Self::opened(db, folder, lock, true)
     }
 
-    /// Open an archive only to look at it. Never creates or upgrades one, or
+    /// Open an archive only to check it. Never creates or upgrades one, or
     /// changes what is saved in it, but keeps others from writing to it while it
     /// is open. SQLite may still undo what an interrupted run left half done.
     pub fn open_to_read(folder: &Path) -> Result<Self, ArchiveError> {
-        let missing = || ArchiveError::Missing(folder.to_path_buf());
-        let io = |err: io::Error| match err.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => missing(),
-            _ => ArchiveError::Io(folder.to_path_buf(), err),
-        };
-        let found = folder.canonicalize().map_err(io)?;
-        if in_messages_folder(&found).map_err(io)? {
-            return Err(ArchiveError::InsideMessagesFolder(found));
-        }
-        if !found.join(DATABASE_NAME).try_exists().map_err(io)? {
-            return Err(missing());
-        }
-        // SQLite could change the file just by opening it.
-        let database = found.join(DATABASE_NAME);
-        schema::check_header(&database).map_err(|err| match err {
-            SchemaError::Io(err) => ArchiveError::Io(database, err),
-            err => err.into(),
-        })?;
+        let found = find(folder)?;
         let (lock, locked) = lock_folder(&found)?;
         // Not opened read-only: SQLite may first have to undo what a killed run
         // left half done.
         let db = open_database(&found, locked)?;
         schema::require_current(&db)?;
         db.pragma_update(None, "query_only", true)?;
-        Self::opened(db, found, lock)
+        Self::opened(db, found, lock, false)
     }
 
-    fn opened(db: Connection, folder: PathBuf, lock: fs::File) -> Result<Self, ArchiveError> {
+    fn opened(
+        db: Connection,
+        folder: PathBuf,
+        lock: fs::File,
+        writes: bool,
+    ) -> Result<Self, ArchiveError> {
         db.set_prepared_statement_cache_capacity(128);
         let mode = fs::metadata(&folder)
             .map_err(|err| ArchiveError::Io(folder.clone(), err))?
@@ -188,6 +179,7 @@ impl Archive {
             db,
             folder,
             private: mode & 0o077 == 0,
+            writes,
             _lock: lock,
         })
     }
@@ -200,6 +192,81 @@ impl Archive {
     pub fn is_private(&self) -> bool {
         self.private
     }
+}
+
+impl Drop for Archive {
+    /// A reader can get in the way of an earlier try, so do it on the way out
+    /// too. If this one fails as well, the next writer does it.
+    fn drop(&mut self) {
+        if self.writes {
+            let _ = empty_wal(&self.db);
+        }
+    }
+}
+
+/// Move everything in the `-wal` file into the database and empty it. Content
+/// that was removed would otherwise stay in there. Waits a few seconds for
+/// readers, and returns false if one was still busy.
+pub(crate) fn empty_wal(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok(row.get::<_, i64>(0)? == 0)
+    })
+}
+
+/// The real path of the archive in `folder`, once we know there is one.
+fn find(folder: &Path) -> Result<PathBuf, ArchiveError> {
+    let missing = || ArchiveError::Missing(folder.to_path_buf());
+    let io = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => missing(),
+        _ => ArchiveError::Io(folder.to_path_buf(), err),
+    };
+    let found = folder.canonicalize().map_err(io)?;
+    if in_messages_folder(&found).map_err(io)? {
+        return Err(ArchiveError::InsideMessagesFolder(found));
+    }
+    let database = found.join(DATABASE_NAME);
+    if !database.try_exists().map_err(io)? {
+        return Err(missing());
+    }
+    // SQLite could change the file just by opening it.
+    schema::check_header(&database).map_err(|err| match err {
+        SchemaError::Io(err) => ArchiveError::Io(database, err),
+        err => err.into(),
+    })?;
+    Ok(found)
+}
+
+/// Open the database to read while another Hermes may be writing to it. Returns
+/// the archive's real path too.
+pub(crate) fn open_shared(folder: &Path) -> Result<(Connection, PathBuf), ArchiveError> {
+    let folder = find(folder)?;
+    // Not opened read-only, for the same reason as in `open_to_read`, and because
+    // even a reader keeps notes in WAL mode.
+    let db = open_database(&folder, true)?;
+    schema::require_current(&db).map_err(|err| match err {
+        SchemaError::Sqlite(err) => busy_or(&folder, err),
+        err => err.into(),
+    })?;
+    db.pragma_update(None, "query_only", true)?;
+    Ok((db, folder))
+}
+
+/// Tell "someone else is using it" from other trouble with the database.
+pub(crate) fn busy_or(folder: &Path, err: rusqlite::Error) -> ArchiveError {
+    match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => ArchiveError::Busy(folder.to_path_buf()),
+        _ => err.into(),
+    }
+}
+
+/// With a write-ahead log, others can read the last finished state while we
+/// write. It needs shared memory, which doesn't work on a network drive, so a
+/// drive that can't lock its folder doesn't get one.
+fn set_journal(db: &Connection, folder_locked: bool) -> rusqlite::Result<()> {
+    let mode = if folder_locked { "wal" } else { "delete" };
+    // SQLite answers with the mode it is in now, which may still be the old one
+    // if this drive can't do it. That is safe, only less convenient.
+    db.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))
 }
 
 /// Lock the folder, or return false if this drive can't do that, as some network
@@ -226,10 +293,7 @@ fn open_database(folder: &Path, folder_locked: bool) -> Result<Connection, Archi
     )?;
     schema::configure(&db)?;
     if !folder_locked {
-        lock_database(&db).map_err(|err| match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::DatabaseBusy) => ArchiveError::Busy(folder.to_path_buf()),
-            _ => err.into(),
-        })?;
+        lock_database(&db).map_err(|err| busy_or(folder, err))?;
     }
     Ok(db)
 }
@@ -301,6 +365,35 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// A drive that can't lock folders gets no `-wal` file, even if the archive
+    /// was moved there from one that can.
+    #[test]
+    fn a_drive_without_locks_does_not_use_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        // The temporary folder is behind a link on a Mac.
+        let folder = dir.path().canonicalize().unwrap();
+        drop(Archive::open(&folder).unwrap());
+        let mode = |db: &Connection| -> String {
+            db.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap()
+        };
+        let db = open_database(&folder, true).unwrap();
+        assert_eq!(mode(&db), "wal");
+        drop(db);
+
+        let db = open_database(&folder, false).unwrap();
+        set_journal(&db, false).unwrap();
+        assert_eq!(mode(&db), "delete");
+        // Nobody can read in the meantime, and they are told why.
+        let other = Connection::open(folder.join(DATABASE_NAME)).unwrap();
+        other.pragma_update(None, "busy_timeout", 0).unwrap();
+        let err = schema::current_version(&other).unwrap_err();
+        let SchemaError::Sqlite(err) = err else {
+            panic!("{err}")
+        };
+        assert!(matches!(busy_or(&folder, err), ArchiveError::Busy(_)));
     }
 
     /// Such as an external drive that isn't connected.

@@ -1,5 +1,5 @@
 use std::{
-    io::{IsTerminal, stderr},
+    io::{self, IsTerminal, Write, stderr, stdout},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use hermes_core::{
     archive::Archive,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
+    read::{Conversation, Kind, PreviewContent, Reader, Section, Sender},
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
     verify::{self, Verdict},
@@ -83,6 +84,24 @@ enum Command {
         #[arg(long)]
         attachment_root: Option<String>,
     },
+    /// Show what is in an archive. Prints your real messages.
+    Query {
+        #[command(subcommand)]
+        what: Query,
+    },
+}
+
+#[derive(Subcommand)]
+enum Query {
+    /// List conversations, newest first: id, date, messages, name, last message.
+    Conversations {
+        /// The archive's folder
+        #[arg(long)]
+        archive: PathBuf,
+        /// List junk instead of everything else
+        #[arg(long)]
+        junk: bool,
+    },
 }
 
 /// Where to read messages from.
@@ -138,7 +157,73 @@ fn main() -> ExitCode {
             }
             None => no_home(),
         },
+        Command::Query {
+            what: Query::Conversations { archive, junk },
+        } => list_conversations(&archive, junk),
     }
+}
+
+fn list_conversations(folder: &Path, junk: bool) -> ExitCode {
+    let section = if junk { Section::Junk } else { Section::Main };
+    let found = Reader::open(folder).and_then(|reader| reader.conversations(section));
+    let list = match found {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("Could not read the archive: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if list.is_empty() {
+        eprintln!("No conversations.");
+    }
+    let mut out = stdout().lock();
+    // Such as `| head`, which closes the pipe when it has seen enough.
+    match list
+        .iter()
+        .try_for_each(|c| print_conversation(&mut out, c))
+    {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+            eprintln!("Could not print the list: {err}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+fn print_conversation(out: &mut impl Write, c: &Conversation) -> io::Result<()> {
+    let day = c.last_message_at_ms.map_or("-".into(), ingest::format_day);
+    write!(out, "{:>5}  {day:>11}  {:>6}  ", c.id, c.message_count)?;
+    write!(out, "{}", printable(&c.title))?;
+    if c.kind == Kind::UnknownSender {
+        write!(out, " [unknown sender]")?;
+    }
+    if let Some(preview) = &c.preview {
+        let content = match &preview.content {
+            PreviewContent::Text(text) => text,
+            PreviewContent::Photo => "Photo",
+            PreviewContent::Video => "Video",
+            PreviewContent::VoiceNote => "Voice note",
+            PreviewContent::Audio => "Audio",
+            PreviewContent::Sticker => "Sticker",
+            PreviewContent::File(name) => name.as_deref().unwrap_or("File"),
+            PreviewContent::App => "Special message",
+            PreviewContent::Unsent => "Unsent message",
+            PreviewContent::Unknown => "A message Hermes can't show yet",
+        };
+        let sender = match &preview.sender {
+            Sender::Me => "You: ".into(),
+            // In a conversation with one person, it's clear who.
+            Sender::Person(person) if c.is_group => format!("{}: ", person.label()),
+            Sender::Person(_) | Sender::Unknown => String::new(),
+        };
+        write!(out, " | {}", printable(&format!("{sender}{content}")))?;
+    }
+    writeln!(out)
+}
+
+/// Other people wrote this. Don't let it control the terminal.
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn no_home() -> ExitCode {
