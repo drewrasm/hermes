@@ -40,6 +40,8 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Chat**: one row in Apple's `chat` table. A single conversation can be split across several chats (different services, duplicates).
 - **Conversation**: what the user sees as one thread: chats merged after deduplication. In the Hermes database it is a derived table with our own stable id.
 - **Participant group**: handles that belong to the same person (same address, same `person_centric_id`, or same Contacts card). Stored as `participant`.
+- **Contact card**: one entry in the Mac's Contacts, with a name and addresses. Hermes saves the names of the ones that match a handle, in `contact`.
+- **Shared address**: a phone number or email on several contact cards, such as a family's phone. It gets a name, but joins nobody.
 - **Representative chat**: the one chat picked to name a merged conversation.
 - **Orphaned message**: a message not linked to any chat. Kept, not dropped.
 - **Recoverable message**: a "recently deleted" message still in Apple's 30-day recovery collection.
@@ -62,11 +64,12 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - Cargo workspace with two crates:
   - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
   - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes snapshot` and `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
-- `hermes-core::schema`: the Hermes database DDL (`migrations/0001_initial.sql`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows.
+- `hermes-core::schema`: the Hermes database DDL (`migrations/`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows.
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
 - `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
 - `hermes-core::iphone`: finds iPhone backups, unlocks them with `crabapple`, and reads the Messages database and attachment files in them. `hermes ingest --iphone --archive <folder>` saves the newest one to the archive.
+- `hermes-core::contacts`: reads names, phone numbers and emails from the Mac's Contacts. Ingest saves the names it can match and joins people's handles with them.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
 - `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations; `hermes query conversations --archive <folder>` prints them. The rest is #2.
 - No sync or app yet. Those are #45 and the UI epic.
@@ -99,6 +102,14 @@ Checked on one Mac and one iPhone. Rules: `docs/schema.md` > Matching across dev
 - **Chats that share a message are one conversation.** **Why**: message guids match across devices, chat guids don't. The crate's rules already join chats with the same people; this adds groups whose name or members differ.
 - **Attachments match within a message, by a unique name or size**, or when each device has only one. **Why**: a wrong match could report a missing photo as saved, so anything unclear stays unmatched. **Rejected**: position (wrong for most messages with several); bubble alone (wrong for about 1 in 20).
 - **An attachment is saved if we have the file from any device.**
+
+### 2026-12-27: Names from Contacts (#32)
+
+- **Names come from this Mac's Contacts and are saved in the archive** at each ingest, only for cards that match a handle. Details: `docs/schema.md` > Contacts. **Why**: the archive has to make sense without this Mac. **Rejected**: looking names up when showing them (lost with the Mac).
+- **A changed name is updated; a deleted card keeps its last name.** The same goes for which handles belong together. **Why**: tidying up Contacts shouldn't turn old conversations back into numbers.
+- **Two addresses are one person only if exactly one card has both.** A shared address gets the name of its fullest card and joins nobody. **Why**: wrongly mixing two people's messages is worse than showing one person twice. **Cost**: someone with a card in two accounts, such as iCloud and Google, usually counts as shared, so their phone and email stay apart.
+- **If any account in Contacts can't be read, none is used**, and ingest goes on with a warning. **Why**: an address could look like it has one owner when it has two.
+- **The matching code is ours, adapted from `imessage-exporter`**, because the crate doesn't have it. **Limit**: a number saved without its country code only matches if it is American.
 
 ### 2026-12-27: Conversation list (#48)
 
@@ -169,7 +180,7 @@ Reviewed table by table. Full design in `docs/schema.md`; DDL in `crates/hermes-
 - **Keys**: guid is the identity, with archive-local integer ids beside it for search and small foreign keys. Replies and reactions have no foreign key to their target, which may be missing. **Rejected**: guid as the only key (FTS5 needs integers).
 - **Reactions get their own table**, one row per add or remove. **Rejected**: tapbacks as message rows (every query has to filter them); current state only (we haven't checked how Apple orders events).
 - **Nothing is removed because it left the source, except unsent content**, which is removed everywhere, including raw data and search. **Why**: matches Messages and respects the sender. **Rejected**: keeping text the sender took back.
-- **People and conversations have our own stable ids**, merged by the crate's `HandleGroups` and `ChatToHandle::dedupe` over our rows, with `merged_into` from day one. **Rejected**: the crate's group ids (they change); merging from the snapshot (it forgets deleted chats); manual splitting in v1. Contacts matching and names are #32.
+- **People and conversations have our own stable ids**, merged by the crate's `HandleGroups` and `ChatToHandle::dedupe` over our rows, with `merged_into` from day one. **Rejected**: the crate's group ids (they change); merging from the snapshot (it forgets deleted chats); manual splitting in v1. Contacts matching and names came later, with #32.
 - **Attachments**: stored once by SHA-256 as `blobs/<2 hex>/<hash>.<ext>`; every attachment has a row even when the file is missing. Unreferenced files are deleted after a successful sync. **Rejected**: no extension (Finder can't preview); readable folders (names clash, folders move on merges).
 - **Search**: one FTS5 table with emoji enabled (searched by prefix). **Rejected for now**: a trigram index for matches inside words (more space; can be added later).
 

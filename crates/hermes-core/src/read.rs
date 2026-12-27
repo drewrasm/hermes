@@ -26,13 +26,55 @@ pub struct Reader {
 pub struct Person {
     /// Ours. Stays the same from one run to the next.
     pub id: i64,
+    /// From Contacts, or the last one it had there.
+    pub name: Option<Name>,
     /// Every phone number and email we know they use, oldest first.
     pub addresses: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name {
+    pub full: String,
+    /// The first name, for where it's clear who is meant.
+    pub short: String,
+}
+
+impl Name {
+    /// A company only counts for a card without a person's name.
+    fn new(
+        given: Option<String>,
+        family: Option<String>,
+        organization: Option<String>,
+    ) -> Option<Self> {
+        let full = match (&given, &family) {
+            (Some(given), Some(family)) => format!("{given} {family}"),
+            _ => given.clone().or(family).or(organization)?,
+        };
+        Some(Self {
+            short: given.unwrap_or_else(|| full.clone()),
+            full,
+        })
+    }
+}
+
 impl Person {
-    /// What to call them. Names come with #32.
+    /// What to call them.
     pub fn label(&self) -> &str {
+        match &self.name {
+            Some(name) => &name.full,
+            None => self.address(),
+        }
+    }
+
+    /// What to call them among others in a conversation.
+    pub fn short_label(&self) -> &str {
+        match &self.name {
+            Some(name) => &name.short,
+            None => self.address(),
+        }
+    }
+
+    fn address(&self) -> &str {
         self.addresses.first().map_or("Unknown", String::as_str)
     }
 }

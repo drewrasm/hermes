@@ -10,6 +10,7 @@ pub(crate) mod files;
 mod matches;
 mod merge;
 pub(crate) mod parse;
+mod people;
 pub(crate) mod shape;
 pub(crate) mod store;
 #[cfg(test)]
@@ -34,6 +35,7 @@ use self::files::{Files, Root};
 pub use self::shape::ShapeReport;
 use crate::{
     archive::{self, Archive, ArchiveError},
+    contacts::{Book, ContactsProblem},
     iphone::{BackupError, Unlocked},
     snapshot::{self, Destination, Snapshot, SnapshotError},
     source::{self, AccessError},
@@ -115,6 +117,11 @@ pub struct Report {
     pub first_message_ms: Option<i64>,
     pub last_message_ms: Option<i64>,
     pub conversations: u64,
+    /// Everyone in the archive, and how many of them have a contact card.
+    pub people: u64,
+    pub people_in_contacts: u64,
+    /// Why names could not be updated, if so. Those we have are kept.
+    pub contacts_problem: Option<ContactsProblem>,
     /// Rows that didn't parse, or not completely, by reason. The raw row is
     /// kept, unless it has no guid to keep it under.
     pub problems: BTreeMap<String, u64>,
@@ -284,11 +291,15 @@ pub(crate) fn snapshot_folder(
 /// `attachment_root` is a copy of the Messages folder the attachment files are
 /// in. Without it, they are looked up in this user's own, but only if the
 /// messages are from this Mac.
+///
+/// `contacts` is the folder with the Contacts to take names from, usually
+/// [`crate::contacts::default_folder`]. Without it, names stay as they are.
 pub fn run(
     archive: &mut Archive,
     input: &Input,
     mac: &Mac,
     attachment_root: Option<&str>,
+    contacts: Option<&Path>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = source_key(mac)?;
@@ -302,13 +313,22 @@ pub fn run(
                 Device::Mac(&key),
                 as_of,
                 &root,
+                contacts,
                 &mut on_progress,
             );
         }
         Input::Live(db) => db,
     };
     let folder = snapshot_folder("ingest", archive.folder(), &key)?;
-    run_live(archive, db, &key, &folder, &root, &mut on_progress)
+    run_live(
+        archive,
+        db,
+        &key,
+        &folder,
+        &root,
+        contacts,
+        &mut on_progress,
+    )
 }
 
 /// Save everything in an iPhone backup to the archive, like [`run`].
@@ -318,17 +338,19 @@ pub fn run(
 pub fn run_iphone(
     archive: &mut Archive,
     backup: &Unlocked,
+    contacts: Option<&Path>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let key = format!("iphone:{}", backup.info().device_id);
     let folder = snapshot_folder("ingest", archive.folder(), &key)?;
-    run_backup(archive, backup, &folder, &mut on_progress)
+    run_backup(archive, backup, &folder, contacts, &mut on_progress)
 }
 
 fn run_backup(
     archive: &mut Archive,
     backup: &Unlocked,
     folder: &Path,
+    contacts: Option<&Path>,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let info = backup.info();
@@ -346,6 +368,7 @@ fn run_backup(
         Device::IPhone(&info.device_id),
         info.made_at_ms,
         &Root::Backup(&contents),
+        contacts,
         on_progress,
     );
     let leftover = contents.remove();
@@ -408,6 +431,7 @@ fn run_live(
     key: &str,
     folder: &Path,
     root: &Root,
+    contacts: Option<&Path>,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let made = make_snapshot(db, folder, on_progress)?;
@@ -417,6 +441,7 @@ fn run_live(
         Device::Mac(key),
         made.taken_at_ms,
         root,
+        contacts,
         on_progress,
     );
     match result {
@@ -481,6 +506,7 @@ fn save(
     device: Device,
     as_of_ms: i64,
     root: &Root,
+    contacts: Option<&Path>,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<Report, IngestError> {
     let src = source::connect(snapshot).map_err(IngestError::Access)?;
@@ -518,11 +544,19 @@ fn save(
     )?;
     let run_id = db.last_insert_rowid();
 
+    let book = contacts.map(Book::read).transpose();
     let report = Report {
         shape,
+        contacts_problem: book.as_ref().err().copied(),
         ..Report::default()
     };
-    let result = save_all(&src, db, source_id, run_id, as_of_ms, report, on_progress);
+    let run = SourceRun {
+        source_id,
+        run_id,
+        as_of_ms,
+    };
+    let book = book.ok().flatten();
+    let result = save_all(&src, db, run, book.as_ref(), report, on_progress);
     let (mut report, wanted) = match result {
         Ok(saved) => saved,
         Err(err) => {
@@ -608,12 +642,22 @@ fn count_attachments(
     Ok(())
 }
 
-fn save_all(
-    src: &Connection,
-    db: &mut Connection,
+/// Which run this is, of what, from when.
+struct SourceRun {
     source_id: i64,
     run_id: i64,
     as_of_ms: i64,
+}
+
+fn save_all(
+    src: &Connection,
+    db: &mut Connection,
+    SourceRun {
+        source_id,
+        run_id,
+        as_of_ms,
+    }: SourceRun,
+    book: Option<&Book>,
     mut report: Report,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<(Report, Vec<(String, Attachment)>), IngestError> {
@@ -633,6 +677,7 @@ fn save_all(
         source_id,
         run_id,
         as_of_ms,
+        book,
         outdated: report.outdated,
         // Counting replies means searching every message for every message.
         has_recoverable: Capabilities::determine(src)?.recoverable_messages,
@@ -661,6 +706,10 @@ fn save_all(
     };
     report.conversations =
         count("SELECT COUNT(*) FROM conversation WHERE merged_into IS NULL AND message_count > 0")?;
+    report.people = count("SELECT COUNT(DISTINCT participant_id) FROM handle")?;
+    report.people_in_contacts = count(
+        "SELECT COUNT(DISTINCT participant_id) FROM handle JOIN handle_contact USING (handle_id)",
+    )?;
 
     tx.execute(
         "UPDATE ingest_run

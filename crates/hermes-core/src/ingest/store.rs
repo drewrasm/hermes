@@ -20,6 +20,7 @@ use super::{
     parse::{self, Body, Content, Parsed, Reaction},
     shape::{self, RawRow},
 };
+use crate::contacts::Book;
 
 /// Bumped when the crate or our mapping changes how a row is parsed, so rows
 /// saved by an older version are parsed again.
@@ -38,6 +39,7 @@ pub(super) struct Run<'a> {
     /// We already read a newer snapshot of this source. This one can add what
     /// we don't have, but can't tell us what is there now.
     pub outdated: bool,
+    pub book: Option<&'a Book>,
     /// Whether the source has Apple's recently-deleted table.
     pub has_recoverable: bool,
     pub report: Report,
@@ -141,7 +143,7 @@ impl Run<'_> {
                 },
             });
         }
-        let ids = merge::save_handles(self.tx, self.run_id, &found, self.outdated)?;
+        let ids = merge::save_handles(self.tx, self.run_id, &found, self.outdated, self.book)?;
         self.handles = rowids.into_iter().zip(ids).collect();
         Ok(())
     }

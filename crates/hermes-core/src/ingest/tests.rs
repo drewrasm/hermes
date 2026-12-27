@@ -5,6 +5,7 @@ use std::io::Cursor;
 use imessage_database::plist::{Dictionary, Value};
 
 use super::*;
+use crate::contacts::tests::{FakeCard, write};
 
 // Message bodies in Apple's `typedstream` format, made with `NSArchiver` from
 // invented text.
@@ -102,6 +103,8 @@ pub(crate) struct World {
     pub(crate) archive: Archive,
     /// Where the fake attachment files are. Never this Mac's own.
     pub(crate) root: Root<'static>,
+    /// A fake Contacts folder. Never this Mac's own.
+    pub(crate) contacts: Option<PathBuf>,
 }
 
 impl World {
@@ -160,7 +163,15 @@ impl World {
             apple,
             archive,
             root,
+            contacts: None,
         }
+    }
+
+    /// Fill in the fake Contacts.
+    pub(crate) fn cards(&mut self, cards: &[FakeCard<'_>]) {
+        let folder = self.dir.path().join("AddressBook");
+        write(&folder, &[cards]);
+        self.contacts = Some(folder);
     }
 
     pub(crate) fn apple(&self, sql: &str) {
@@ -279,6 +290,7 @@ impl World {
             Device::Mac(mac),
             as_of,
             &self.root,
+            self.contacts.as_deref(),
             &mut |_| {},
         )
     }
@@ -860,6 +872,127 @@ fn chats_can_merge_later() {
     );
 }
 
+/// One direct chat for each of two addresses, to see who is who. The group has
+/// someone else in it too, or it would become a chat with one person.
+fn phone_and_email() -> World {
+    let world = World::new();
+    world.apple(
+        "INSERT INTO handle (ROWID, id, service) VALUES (4, '+15550177', 'iMessage');
+         INSERT INTO chat_handle_join VALUES (3, 4);
+         INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name)
+             VALUES (4, 'iMessage;-;sam@example.com', 45, 'sam@example.com', 'iMessage');
+         INSERT INTO chat_handle_join VALUES (4, 3);",
+    );
+    world.message("a", 1, 10, "from my phone");
+    world.message("b", 4, 20, "from my laptop");
+    world
+}
+
+const DIRECT: &str = "SELECT COUNT(*) FROM conversation
+                      WHERE merged_into IS NULL AND message_count > 0 AND is_group = 0";
+const NAMES: &str = "SELECT concat_ws(' ', given_name, family_name) FROM contact
+                     ORDER BY contact_id";
+
+#[test]
+fn a_contact_card_joins_a_phone_and_an_email() {
+    let mut world = phone_and_email();
+    let report = world.read(1);
+    assert_eq!((report.people, report.people_in_contacts), (3, 0));
+    assert_eq!(world.get::<i64>(DIRECT), 2);
+
+    world.cards(&[
+        ("sam", "Sam", "Lee", "", &["555-0100", "sam@example.com"]),
+        ("other", "Not", "Saved", "", &["555-0199"]),
+    ]);
+    let report = world.read(2);
+    // Too short for a phone number with its country code left out.
+    assert_eq!(report.people_in_contacts, 1);
+    assert_eq!(world.get::<i64>(DIRECT), 2);
+
+    world.cards(&[
+        ("sam", "Sam", "Lee", "", &["+1 555 0100", "sam@example.com"]),
+        ("other", "Not", "Saved", "", &["555-0199"]),
+    ]);
+    let report = world.read(3);
+    assert_eq!((report.people, report.people_in_contacts), (2, 1));
+    assert_eq!(world.get::<i64>(DIRECT), 1);
+    assert_eq!(world.all(NAMES), ["Sam Lee"], "nobody else is saved");
+}
+
+#[test]
+fn a_group_of_one_persons_addresses_is_a_chat_with_them() {
+    let mut world = World::new();
+    world.message("a", 1, 10, "direct");
+    world.message("b", 3, 20, "in the group");
+    world.read(1);
+    let count = "SELECT COUNT(*) FROM conversation WHERE merged_into IS NULL AND message_count > 0";
+    assert_eq!(world.get::<i64>(count), 2);
+    world.cards(&[("sam", "Sam", "", "", &["+15550100", "sam@example.com"])]);
+    world.read(2);
+    // The crate's rule: the same people is the same conversation.
+    assert_eq!(world.get::<i64>(count), 1);
+    // Without the card's phone number, still: what we know is kept.
+    world.cards(&[]);
+    world.read(3);
+    assert_eq!(world.get::<i64>(count), 1);
+}
+
+#[test]
+fn a_shared_address_gets_a_name_but_joins_nobody() {
+    let mut world = phone_and_email();
+    world.cards(&[
+        ("sam", "Sam", "", "", &["+15550100", "sam@example.com"]),
+        ("kim", "Kim", "Lee", "", &["+15550100"]),
+    ]);
+    world.read(1);
+    assert_eq!(world.get::<i64>(DIRECT), 2);
+    assert_eq!(world.all(NAMES).len(), 2);
+
+    // Once Kim has another number, it is only Sam's.
+    world.cards(&[
+        ("sam", "Sam", "", "", &["+15550100", "sam@example.com"]),
+        ("kim", "Kim", "Lee", "", &["+15550123"]),
+    ]);
+    world.read(2);
+    assert_eq!(world.get::<i64>(DIRECT), 1);
+    assert_eq!(world.all(NAMES), ["Sam"]);
+
+    // And the other way around, they split again.
+    world.cards(&[
+        ("sam", "Sam", "", "", &["sam@example.com"]),
+        ("kim", "Kim", "Lee", "", &["+15550100"]),
+    ]);
+    world.read(3);
+    assert_eq!(world.get::<i64>(DIRECT), 2);
+}
+
+#[test]
+fn names_follow_contacts_but_are_never_lost() {
+    let mut world = phone_and_email();
+    let both: &[&str] = &["+15550100", "sam@example.com"];
+    world.cards(&[("sam", "Sam", "", "", both)]);
+    world.read(1);
+    // The new name is for all of them, also the number the card no longer has.
+    world.cards(&[("sam", "Samantha", "", "", &["sam@example.com"])]);
+    world.read(2);
+    assert_eq!(world.all(NAMES), ["Samantha"]);
+    assert_eq!(world.get::<i64>(DIRECT), 1);
+
+    world.cards(&[("sam", "", "", "", both)]);
+    world.read(3);
+    assert_eq!(world.all(NAMES), ["Samantha"]);
+    world.cards(&[]);
+    assert_eq!(world.read(4).contacts_problem, None);
+    let folder = world.contacts.clone().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let report = world.read(5);
+    assert_eq!(report.contacts_problem, Some(ContactsProblem::Missing));
+    world.contacts = None;
+    world.read(6);
+    assert_eq!(world.all(NAMES), ["Samantha"]);
+    assert_eq!(world.get::<i64>(DIRECT), 1);
+}
+
 #[test]
 fn old_attachments_without_a_guid_get_one() {
     let mut world = World::new();
@@ -903,6 +1036,7 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
             "name:a",
             &folder,
             &world.root,
+            None,
             &mut |_| {},
         );
         let Err(IngestError::AfterSnapshot {
@@ -926,6 +1060,7 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
         "name:a",
         &folder,
         &world.root,
+        None,
         &mut |now| {
             if stages.last() != Some(&now.stage) {
                 stages.push(now.stage);
@@ -965,6 +1100,7 @@ fn a_snapshot_the_user_made_is_kept() {
         &mut world.archive,
         &Input::Snapshot(path.clone()),
         &mac,
+        None,
         None,
         |_| {},
     )
@@ -1204,6 +1340,7 @@ fn trouble_with_the_archive_keeps_the_messages_and_finished_files() {
         "name:a",
         &snapshots,
         &world.root,
+        None,
         &mut |_| {},
     );
     assert!(matches!(result, Err(IngestError::Files(_))), "{result:?}");
@@ -1396,7 +1533,14 @@ fn read_backup(world: &mut World, fake: &mut crate::iphone::tests::Fake) -> Repo
     fake.messages(fs::read(world.dir.path().join("apple.db")).unwrap());
     fake.write();
     let work = world.dir.path().join("work");
-    let report = run_backup(&mut world.archive, &fake.unlock(), &work, &mut |_| {}).unwrap();
+    let report = run_backup(
+        &mut world.archive,
+        &fake.unlock(),
+        &work,
+        world.contacts.as_deref(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(fs::read_dir(work).unwrap().count(), 0, "left something");
     report
 }
@@ -1421,8 +1565,11 @@ fn an_iphone_backup_adds_what_the_mac_lacks() {
         );
         let mut fake = Fake::new(world.dir.path().join("backup"), encrypted);
         fake.attachment("x/p.heic", b"photo");
+        // Names are this Mac's, whichever device the messages are from.
+        world.cards(&[("sam", "Sam", "", "", &["+15550100"])]);
         let report = read_backup(&mut world, &mut fake);
 
+        assert_eq!((report.people, report.people_in_contacts), (2, 1));
         assert_eq!((report.messages_seen, report.messages_new), (3, 1));
         assert_eq!(world.state("both"), "present present");
         assert_eq!(world.state("phone"), "present");
@@ -1456,7 +1603,7 @@ fn a_file_that_cannot_be_decrypted_is_noted_and_tried_again() {
     fake.write();
     fs::write(fake.path(&id), [0; 32]).unwrap();
     let work = world.dir.path().join("work");
-    run_backup(&mut world.archive, &fake.unlock(), &work, &mut |_| {}).unwrap();
+    run_backup(&mut world.archive, &fake.unlock(), &work, None, &mut |_| {}).unwrap();
     assert_eq!(world.status("PHN-1"), "unreadable: invalid data");
     assert!(world.blobs().is_empty());
 
@@ -1480,7 +1627,7 @@ fn a_backup_replaced_while_copying_stops_the_run() {
         fake.write();
         let unlocked = fake.unlock();
         let work = world.dir.path().join("work");
-        let result = run_backup(&mut world.archive, &unlocked, &work, &mut |now| {
+        let result = run_backup(&mut world.archive, &unlocked, &work, None, &mut |now| {
             if now.stage == Stage::Files && now.done == 0 {
                 fake.status("new");
                 if damaged {
@@ -1517,7 +1664,7 @@ fn files_of_an_unencrypted_backup_are_checked() {
     std::os::unix::fs::symlink(outside, link).unwrap();
     fs::write(fake.path(&fake.files[1].0), "pho").unwrap();
     let work = world.dir.path().join("work");
-    run_backup(&mut world.archive, &fake.unlock(), &work, &mut |_| {}).unwrap();
+    run_backup(&mut world.archive, &fake.unlock(), &work, None, &mut |_| {}).unwrap();
     assert_eq!(world.status("LINK"), "unreadable: outside the backup");
     assert_eq!(
         world.status("SHORT"),

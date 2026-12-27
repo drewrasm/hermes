@@ -41,7 +41,7 @@ Reading `chat.db` or an iPhone backup needs Full Disk Access for whatever runs t
 ## Layout
 
 ```
-crates/hermes-core/   all logic (source access, diagnostics, schema, snapshot, archive, ingest, iPhone backups, verify, read)
+crates/hermes-core/   all logic (source access, diagnostics, schema, contacts, snapshot, archive, ingest, iPhone backups, verify, read)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
 docs/schema.md        Hermes database design
 GLOSSARY.md           terms, current behavior, decisions

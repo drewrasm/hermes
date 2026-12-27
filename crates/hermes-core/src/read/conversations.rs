@@ -10,7 +10,7 @@ use imessage_database::{
     tables::chat::ChatFilterStatus,
 };
 
-use super::{Person, Reader};
+use super::{Name, Person, Reader};
 use crate::archive::ArchiveError;
 
 /// How much of a message the list gets, in characters.
@@ -162,6 +162,23 @@ fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation
     Ok(found)
 }
 
+/// What to call someone among these people: their first name, unless someone
+/// else has the same one.
+fn among<'a>(people: &[Person], person: &'a Person) -> &'a str {
+    let short = person.short_label();
+    let is_shared = people
+        .iter()
+        .any(|other| other.id != person.id && other.short_label() == short);
+    if is_shared { person.label() } else { short }
+}
+
+impl Conversation {
+    /// What to call someone in this conversation, such as who sent the preview.
+    pub fn label<'a>(&self, person: &'a Person) -> &'a str {
+        among(&self.people, person)
+    }
+}
+
 /// The name a group was given or, without one, its people.
 fn title(
     given: Option<String>,
@@ -172,7 +189,10 @@ fn title(
     if let Some(name) = given.map(|name| one_line(&name)).filter(|n| !n.is_empty()) {
         return name;
     }
-    let names: Vec<&str> = people.iter().map(Person::label).collect();
+    let names: Vec<&str> = match people {
+        [one] => vec![one.label()],
+        _ => people.iter().map(|person| among(people, person)).collect(),
+    };
     match names[..] {
         // A group's address is a code, which says nothing.
         [] => address
@@ -201,16 +221,35 @@ impl People {
             by_handle: HashMap::new(),
             by_id: HashMap::new(),
         };
-        let mut statement =
-            db.prepare("SELECT handle_id, participant_id, address FROM handle ORDER BY handle_id")?;
+        let mut statement = db.prepare(
+            "SELECT h.handle_id, h.participant_id, h.address, l.is_shared,
+                    c.given_name, c.family_name, c.organization
+             FROM handle h LEFT JOIN handle_contact l USING (handle_id)
+                           LEFT JOIN contact c USING (contact_id)
+             ORDER BY h.handle_id",
+        )?;
+        // Whose name is from a card with an address that others have too.
+        let mut unsure: HashSet<i64> = HashSet::new();
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let (id, address) = (row.get(1)?, row.get(2)?);
             people.by_handle.insert(row.get(0)?, id);
             let person = people.by_id.entry(id).or_insert_with(|| Person {
                 id,
+                name: None,
                 addresses: Vec::new(),
             });
+            let is_shared = row.get::<_, Option<bool>>(3)?.unwrap_or(false);
+            if (person.name.is_none() || (unsure.contains(&id) && !is_shared))
+                && let Some(name) = Name::new(row.get(4)?, row.get(5)?, row.get(6)?)
+            {
+                person.name = Some(name);
+                if is_shared {
+                    unsure.insert(id);
+                } else {
+                    unsure.remove(&id);
+                }
+            }
             // The same address on iMessage and SMS is two handles.
             if !person.addresses.contains(&address) {
                 person.addresses.push(address);

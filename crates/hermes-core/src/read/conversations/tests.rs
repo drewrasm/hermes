@@ -57,6 +57,7 @@ fn chats_with_one_person_are_one_conversation() {
 fn a_group_without_a_name_is_called_by_its_people() {
     let person = |n: i64| Person {
         id: n,
+        name: None,
         addresses: vec![format!("p{n}")],
     };
     let people: Vec<Person> = (1..=5).map(person).collect();
@@ -71,6 +72,42 @@ fn a_group_without_a_name_is_called_by_its_people() {
     assert_eq!(
         title(None, &[], false, Some("+15550100".into())),
         "+15550100"
+    );
+}
+
+#[test]
+fn people_are_called_by_their_names() {
+    let mut world = World::new();
+    world.message("a", 1, 10, "hi");
+    world.message("b", 3, 20, "lunch?");
+    world.apple("UPDATE chat SET display_name = NULL");
+    let titles = |world: &mut World, as_of, cards: &[_]| {
+        world.cards(cards);
+        world.read(as_of);
+        world.titles()
+    };
+    let kim = |first, last, company| ("kim", first, last, company, &["+15550100"][..]);
+    let sam = ("sam", "Sam", "Fox", "", &["sam@example.com"][..]);
+    assert_eq!(
+        titles(&mut world, 1, &[kim("Kim", "Lee", "Acme"), sam]),
+        ["Kim & Sam", "Kim Lee"]
+    );
+    let sender = |world: &World| {
+        let group = world.list().remove(0);
+        let Sender::Person(person) = group.preview.clone().unwrap().sender else {
+            panic!("{group:?}")
+        };
+        group.label(&person).to_owned()
+    };
+    assert_eq!(sender(&world), "Kim");
+    assert_eq!(
+        titles(&mut world, 2, &[kim("Sam", "Lee", ""), sam]),
+        ["Sam Lee & Sam Fox", "Sam Lee"]
+    );
+    assert_eq!(sender(&world), "Sam Lee");
+    assert_eq!(
+        titles(&mut world, 3, &[kim("", "", "Acme"), sam]),
+        ["Acme & Sam", "Acme"]
     );
 }
 

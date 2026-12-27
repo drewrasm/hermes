@@ -4,6 +4,7 @@
 //! See `GLOSSARY.md` at the repo root for terms and decisions.
 
 pub mod archive;
+pub mod contacts;
 pub mod ingest;
 pub mod iphone;
 pub mod read;
