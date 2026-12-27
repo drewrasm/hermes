@@ -12,7 +12,10 @@ use std::{
 
 use imessage_database::rusqlite::{self, Connection, OptionalExtension, params};
 
-use super::{FileKind, Reader, conversations};
+use super::{
+    FileKind, Reader,
+    conversations::{self, People},
+};
 use crate::{
     archive::{self, ArchiveError},
     ingest::{self, Mac, files::NOT_COPIED_YET},
@@ -308,7 +311,7 @@ impl Reader {
     /// miss, then by date, newest first.
     pub fn unsaved_files(&self) -> Result<Vec<UnsavedFile>, ArchiveError> {
         self.at_one_moment(|db| {
-            let titles: HashMap<i64, String> = conversations::load(db, None)?
+            let titles: HashMap<i64, String> = conversations::load(db, &People::load(db)?, None)?
                 .into_iter()
                 .map(|c| (c.id, c.title))
                 .collect();

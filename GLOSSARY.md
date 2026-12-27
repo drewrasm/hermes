@@ -78,7 +78,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::iphone`: finds iPhone backups, unlocks them with `crabapple`, and reads the Messages database and attachment files in them. `hermes ingest --iphone --archive <folder>` saves the newest one to the archive.
 - `hermes-core::contacts`: reads names, phone numbers and emails from the Mac's Contacts. Ingest saves the names it can match and joins people's handles with them.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
-- `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations and pages through their messages; `hermes query conversations` and `hermes query messages` print them. `hermes query health` prints how the archive is doing. The rest is #2.
+- `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations, pages through their messages and searches them; `hermes query conversations`, `messages` and `search` print the results. `hermes query health` prints how the archive is doing. The rest is #2.
 - No sync or app yet. Those are #45 and the UI epic.
 
 Planned flow:
@@ -134,6 +134,16 @@ Checked on one Mac. Details: `docs/schema.md` > Messages.
 - **A file must be as long as the backup says, and inside the backup.** **Why**: about 1 in 256 files decrypted with the wrong key looks valid otherwise, and `--backup` could be given a folder made to lead elsewhere.
 - **An attachment's file is looked up by its path in Apple's index.** **Why**: `imessage-database` works out its name in the backup only for paths that start with `~`, and some have the iPhone's full path.
 - **Later**: `hermes verify` for iPhone backups.
+
+### 2026-12-27: Search (#51)
+
+- **A message has to have every word, in any order, and the last word can be unfinished.** Quotes mean side by side, and a closing quote means that the last word is finished. Words typed without a space, such as "wi-fi", have to be side by side too. **Why**: results appear while typing. **Rejected**: only words side by side (misses "the house by the lake").
+- **Best match**: text and subject before file names and link titles, then words side by side before words apart, then SQLite's own score, then the newest.
+- **Each result is in one tab**, so the counts add up: Photos if it has a photo or video, or else Links, or else Messages. **Rejected**: counting it in both.
+- **A person's name finds people and named groups, not their messages.** Choosing one sets a filter. **Later**: understanding "photos from Mom" or "2019". **Rejected for now**: guessing that someone means a filter (wrong when they want those words).
+- **Results are grouped by conversation**, the one with the first result first, with a few from each and how many there are.
+- **Junk is left out but counted**. It can be included, and always is when searching in one junk conversation.
+- **Names that Messages never shows don't match**: those of stickers, custom emoji and the data behind link previews. They are mostly random codes, which short words would match. The index does have them; reading leaves them out.
 
 ### 2026-12-27: Matching chats and attachments across devices (#37)
 

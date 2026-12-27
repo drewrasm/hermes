@@ -329,6 +329,9 @@ with the message; triggers can't, because `extras` spans tables. It can be rebui
 | Middle of a word ("irthd") | No. A trigram index would do it, for more space |
 | A word inside a Japanese or Chinese sentence | No |
 
+The index has the names of all attachments, also ones Messages never shows, such as
+`<random code>.pluginPayloadAttachment`. `read/search.rs` leaves out messages that only match one of those.
+
 ## Versions and migrations
 
 - `PRAGMA user_version` is the schema version. Migrations are embedded SQL, forward only, each in

@@ -95,7 +95,7 @@ struct Last {
 impl Reader {
     /// List every conversation that has messages, newest first.
     pub fn conversations(&self, section: Section) -> Result<Vec<Conversation>, ArchiveError> {
-        let mut found = self.at_one_moment(|db| load(db, None))?;
+        let mut found = self.at_one_moment(|db| load(db, &People::load(db)?, None))?;
         found.retain(|c| (c.kind == Kind::Junk) == (section == Section::Junk));
         Ok(found)
     }
@@ -104,7 +104,7 @@ impl Reader {
     /// another gives that other one.
     pub fn conversation(&self, id: i64) -> Result<Option<Conversation>, ArchiveError> {
         self.at_one_moment(|db| match survivor(db, id)? {
-            Some(id) => Ok(load(db, Some(id))?.pop()),
+            Some(id) => Ok(load(db, &People::load(db)?, Some(&[id]))?.pop()),
             None => Ok(None),
         })
     }
@@ -121,9 +121,17 @@ pub(super) fn survivor(db: &Connection, id: i64) -> rusqlite::Result<Option<i64>
     .optional()
 }
 
-pub(super) fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation>> {
-    let people = People::load(db)?;
-    let mut chats = chats(db, only)?;
+/// Conversations that have messages, newest first: all of them, or only these.
+pub(super) fn load(
+    db: &Connection,
+    people: &People,
+    only: Option<&[i64]>,
+) -> rusqlite::Result<Vec<Conversation>> {
+    let mut chats = match only {
+        Some([]) => return Ok(vec![]),
+        Some([one]) => chats(db, Some(*one))?,
+        _ => chats(db, None)?,
+    };
     let members = members(db)?;
 
     let mut statement = db.prepare(
@@ -131,9 +139,9 @@ pub(super) fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<C
                 v.last_message_at_ms, v.representative_chat_id, c.chat_identifier
          FROM conversation v LEFT JOIN chat c ON c.chat_id = v.representative_chat_id
          WHERE v.merged_into IS NULL AND v.message_count > 0
-           AND (?1 IS NULL OR v.conversation_id = ?1)",
+           AND (?1 IS NULL OR v.conversation_id IN (SELECT value FROM json_each(?1)))",
     )?;
-    let mut rows = statement.query([only])?;
+    let mut rows = statement.query([only.map(json)])?;
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;
@@ -147,7 +155,7 @@ pub(super) fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<C
             .map_or(&[][..], Vec::as_slice);
         let people_here = people.of(handles);
         let is_group = row.get(2)?;
-        let last = latest(db, &chats.ids, &people)?;
+        let last = latest(db, &chats.ids, people)?;
         found.push(Conversation {
             id,
             title: title(row.get(1)?, &people_here, is_group, row.get(6)?),
@@ -164,6 +172,12 @@ pub(super) fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<C
     }
     found.sort_by_key(|c| Reverse((c.last_message_at_ms, c.id)));
     Ok(found)
+}
+
+/// Ids as a list that SQLite can read.
+pub(super) fn json(ids: &[i64]) -> String {
+    let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+    format!("[{}]", ids.join(","))
 }
 
 /// What to call someone among these people: their first name, unless someone
@@ -262,6 +276,10 @@ impl People {
         Ok(people)
     }
 
+    pub(super) fn all(&self) -> impl Iterator<Item = &Person> {
+        self.by_id.values()
+    }
+
     fn who(&self, handle: i64) -> Option<&Person> {
         self.by_id.get(self.by_handle.get(&handle)?)
     }
@@ -299,6 +317,12 @@ pub(super) struct Chats {
     pub(super) ids: Vec<i64>,
     /// Junk only if every chat is, so nothing real gets hidden.
     kind: Option<Kind>,
+}
+
+impl Chats {
+    pub(super) fn kind(&self) -> Option<Kind> {
+        self.kind
+    }
 }
 
 pub(super) fn chats(db: &Connection, only: Option<i64>) -> rusqlite::Result<HashMap<i64, Chats>> {
