@@ -768,8 +768,17 @@ fn hardware_id() -> Option<String> {
 
 /// A date for people to read, in this Mac's time zone, such as `4 Mar 2025`.
 pub fn format_day(ms: i64) -> String {
+    format(ms, "%-d %b %Y")
+}
+
+/// The same with the time, like `31 May 2024 14:05`.
+pub fn format_time(ms: i64) -> String {
+    format(ms, "%-d %b %Y %H:%M")
+}
+
+fn format(ms: i64, pattern: &str) -> String {
     match Local.timestamp_millis_opt(ms).single() {
-        Some(time) => time.format("%-d %b %Y").to_string(),
+        Some(time) => time.format(pattern).to_string(),
         None => "unknown date".into(),
     }
 }

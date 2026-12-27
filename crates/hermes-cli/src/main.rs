@@ -10,7 +10,10 @@ use hermes_core::{
     contacts,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     iphone::{self, BackupError, BackupInfo, Unlocked},
-    read::{Conversation, Kind, PreviewContent, Reader, Section, Sender},
+    read::{
+        self, Conversation, File, FileKind, FileState, Kind, Message, MessageKind, Page, Part,
+        PartKind, Place, PreviewContent, ReactionKind, Reader, Section, Sender, Start,
+    },
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
     verify::{self, Verdict},
@@ -112,6 +115,57 @@ enum Query {
         #[arg(long)]
         junk: bool,
     },
+    /// Show the messages in a conversation, oldest first: id, time, sender, text.
+    #[command(group(clap::ArgGroup::new("place").required(true)))]
+    Messages {
+        /// The archive's folder
+        #[arg(long)]
+        archive: PathBuf,
+        /// A conversation's id, from `hermes query conversations`
+        #[arg(long, group = "place")]
+        conversation: Option<i64>,
+        /// Messages that belong to no conversation
+        #[arg(long, group = "place")]
+        no_conversation: bool,
+        #[command(flatten)]
+        start: StartArgs,
+        /// How many messages to show
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..))]
+        limit: u16,
+    },
+}
+
+/// Which messages to show. Without any of these, the latest.
+#[derive(Args)]
+#[group(multiple = false)]
+struct StartArgs {
+    /// Those before the message with this id
+    #[arg(long)]
+    before: Option<i64>,
+    /// Those after the message with this id
+    #[arg(long)]
+    after: Option<i64>,
+    /// The message with this id, and those around it
+    #[arg(long)]
+    around: Option<i64>,
+    /// Those from this day on, like 2024-05-31
+    #[arg(long, value_parser = parse_day)]
+    date: Option<i64>,
+}
+
+impl StartArgs {
+    fn resolve(&self) -> Start {
+        let before = self.before.map(Start::Before);
+        before
+            .or(self.after.map(Start::After))
+            .or(self.around.map(Start::Around))
+            .or(self.date.map(Start::Date))
+            .unwrap_or(Start::Latest)
+    }
+}
+
+fn parse_day(day: &str) -> Result<i64, &'static str> {
+    read::start_of_day(day).ok_or("expected a date like 2024-05-31")
 }
 
 /// Where to read messages from.
@@ -177,6 +231,19 @@ fn main() -> ExitCode {
         Command::Query {
             what: Query::Conversations { archive, junk },
         } => list_conversations(&archive, junk),
+        Command::Query {
+            what:
+                Query::Messages {
+                    archive,
+                    conversation,
+                    start,
+                    limit,
+                    ..
+                },
+        } => {
+            let place = conversation.map_or(Place::NoConversation, Place::Conversation);
+            list_messages(&archive, place, start.resolve(), limit.into())
+        }
     }
 }
 
@@ -194,11 +261,15 @@ fn list_conversations(folder: &Path, junk: bool) -> ExitCode {
         eprintln!("No conversations.");
     }
     let mut out = stdout().lock();
-    // Such as `| head`, which closes the pipe when it has seen enough.
-    match list
-        .iter()
-        .try_for_each(|c| print_conversation(&mut out, c))
-    {
+    printed(
+        list.iter()
+            .try_for_each(|c| print_conversation(&mut out, c)),
+    )
+}
+
+fn printed(result: io::Result<()>) -> ExitCode {
+    match result {
+        // Such as `| head`, which closes the pipe when it has seen enough.
         Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
             eprintln!("Could not print the list: {err}");
             ExitCode::FAILURE
@@ -215,18 +286,7 @@ fn print_conversation(out: &mut impl Write, c: &Conversation) -> io::Result<()> 
         write!(out, " [unknown sender]")?;
     }
     if let Some(preview) = &c.preview {
-        let content = match &preview.content {
-            PreviewContent::Text(text) => text,
-            PreviewContent::Photo => "Photo",
-            PreviewContent::Video => "Video",
-            PreviewContent::VoiceNote => "Voice note",
-            PreviewContent::Audio => "Audio",
-            PreviewContent::Sticker => "Sticker",
-            PreviewContent::File(name) => name.as_deref().unwrap_or("File"),
-            PreviewContent::App => "Special message",
-            PreviewContent::Unsent => "Unsent message",
-            PreviewContent::Unknown => "A message Hermes can't show yet",
-        };
+        let content = describe_content(&preview.content);
         let sender = match &preview.sender {
             Sender::Me => "You: ".into(),
             // In a conversation with one person, it's clear who.
@@ -236,6 +296,173 @@ fn print_conversation(out: &mut impl Write, c: &Conversation) -> io::Result<()> 
         write!(out, " | {}", printable(&format!("{sender}{content}")))?;
     }
     writeln!(out)
+}
+
+fn describe_content(content: &PreviewContent) -> &str {
+    match content {
+        PreviewContent::Text(text) => text,
+        PreviewContent::Photo => "Photo",
+        PreviewContent::Video => "Video",
+        PreviewContent::VoiceNote => "Voice note",
+        PreviewContent::Audio => "Audio",
+        PreviewContent::Sticker => "Sticker",
+        PreviewContent::File(name) => name.as_deref().unwrap_or("File"),
+        PreviewContent::App => "Special message",
+        PreviewContent::Unsent => "Unsent message",
+        PreviewContent::Unknown => "A message Hermes can't show yet",
+    }
+}
+
+fn list_messages(folder: &Path, place: Place, start: Start, limit: usize) -> ExitCode {
+    let found = Reader::open(folder).and_then(|reader| reader.messages(place, start, limit));
+    let page = match found {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            eprintln!("There is no such conversation, or the message isn't in it.");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("Could not read the archive: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if page.messages.is_empty() {
+        eprintln!("No messages.");
+    }
+    printed(print_page(&mut stdout().lock(), &page))
+}
+
+fn print_page(out: &mut impl Write, page: &Page) -> io::Result<()> {
+    let (first, last) = (page.messages.first(), page.messages.last());
+    if let Some(first) = first.filter(|_| page.has_older) {
+        writeln!(out, "(older: --before {})", first.id)?;
+    }
+    for message in &page.messages {
+        print_message(out, message)?;
+    }
+    if let Some(last) = last.filter(|_| page.has_newer) {
+        writeln!(out, "(newer: --after {})", last.id)?;
+    }
+    Ok(())
+}
+
+fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
+    let time = ingest::format_time(m.sent_at_ms);
+    write!(out, "{:>7}  {time:>17}  {}", m.id, name(&m.sender))?;
+    if m.is_recently_deleted {
+        write!(out, " [recently deleted in Messages]")?;
+    }
+    match m.kind {
+        MessageKind::Message => writeln!(out)?,
+        MessageKind::Event => return writeln!(out, ": [an event Hermes can't show yet]"),
+        MessageKind::Unknown => return writeln!(out, ": [something Hermes can't show yet]"),
+    }
+    let mut line = |text: &str| writeln!(out, "{:28}{}", "", printable(text));
+    if let Some(reply) = &m.reply_to {
+        match &reply.original {
+            Some(quote) => line(&format!(
+                "> {}: {}",
+                name(&quote.sender),
+                describe_content(&quote.content)
+            ))?,
+            None => line("> a message that isn't in the archive")?,
+        }
+    }
+    if let Some(subject) = &m.subject {
+        line(&format!("Subject: {subject}"))?;
+    }
+    for part in &m.parts {
+        // The address is printed with its title below.
+        let is_address = |text: &String| m.links.iter().any(|link| link.url == text.trim());
+        print_part(&mut line, part, !part.text.as_ref().is_some_and(is_address))?;
+    }
+    let mut others = m
+        .other_files
+        .iter()
+        .filter(|file| !file.is_hidden)
+        .peekable();
+    let lacks_file = |part: &Part| part.kind == PartKind::File && part.files.is_empty();
+    if others.peek().is_none() && m.parts.iter().any(lacks_file) {
+        line("[a file that isn't in the archive]")?;
+    }
+    for file in others {
+        line(&describe_file(file))?;
+    }
+    for link in &m.links {
+        let title = link.title.as_deref().unwrap_or("Link");
+        line(&format!("[{title}: {}]", link.url))?;
+    }
+    Ok(())
+}
+
+fn print_part(
+    line: &mut impl FnMut(&str) -> io::Result<()>,
+    part: &Part,
+    with_text: bool,
+) -> io::Result<()> {
+    for file in part.files.iter().filter(|file| !file.is_hidden) {
+        line(&describe_file(file))?;
+    }
+    let text = part.text.iter().filter(|_| with_text);
+    for text in text.flat_map(|text| text.lines()) {
+        line(text)?;
+    }
+    match part.kind {
+        PartKind::Text | PartKind::File | PartKind::Link => {}
+        PartKind::App => line("[special message]")?,
+        PartKind::Unsent => line("[unsent]")?,
+        PartKind::Unknown => line("[a message Hermes can't show yet]")?,
+    }
+    for revision in &part.revisions {
+        line(&format!("  before editing: {}", revision.text))?;
+    }
+    for reaction in &part.reactions {
+        let what = match &reaction.kind {
+            ReactionKind::Loved => "loved this",
+            ReactionKind::Liked => "liked this",
+            ReactionKind::Disliked => "disliked this",
+            ReactionKind::Laughed => "laughed at this",
+            ReactionKind::Emphasized => "emphasized this",
+            ReactionKind::Questioned => "questioned this",
+            ReactionKind::Emoji(emoji) => emoji.as_deref().unwrap_or("reacted with an emoji"),
+            ReactionKind::Sticker(_) => "put a sticker on this",
+        };
+        line(&format!("  {} {what}", name(&reaction.sender)))?;
+    }
+    match part.reply_count {
+        0 => Ok(()),
+        1 => line("  1 reply"),
+        count => line(&format!("  {count} replies")),
+    }
+}
+
+fn describe_file(file: &File) -> String {
+    let kind = match file.kind {
+        FileKind::Photo => "Photo",
+        FileKind::Video => "Video",
+        FileKind::VoiceNote => "Voice note",
+        FileKind::Audio => "Audio",
+        FileKind::Sticker => "Sticker",
+        FileKind::Other => "File",
+    };
+    let name = file.name.as_deref().unwrap_or("no name");
+    let (what, why) = match &file.state {
+        FileState::Stored { size, .. } => {
+            return format!("[{kind}: {name}, {}]", format_file_size(*size));
+        }
+        FileState::Missing(why) => ("missing", why),
+        FileState::Unreadable(why) => ("unreadable", why),
+    };
+    let why = why.as_deref().unwrap_or("no reason known");
+    format!("[{kind}: {name}, {what}: {why}]")
+}
+
+fn name(sender: &Sender) -> String {
+    match sender {
+        Sender::Me => "You".into(),
+        Sender::Person(person) => printable(person.label()),
+        Sender::Unknown => "Unknown".into(),
+    }
 }
 
 /// Other people wrote this. Don't let it control the terminal.

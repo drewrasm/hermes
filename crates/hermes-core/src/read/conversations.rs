@@ -6,11 +6,14 @@ use std::{
 };
 
 use imessage_database::{
-    rusqlite::{self, Connection, OptionalExtension, Row},
+    rusqlite::{self, Connection, OptionalExtension, params},
     tables::chat::ChatFilterStatus,
 };
 
-use super::{Name, Person, Reader};
+use super::{
+    Name, Person, Reader,
+    files::{self, FileKind},
+};
 use crate::archive::ArchiveError;
 
 /// How much of a message the list gets, in characters.
@@ -100,21 +103,22 @@ impl Reader {
     /// One conversation, junk or not. An id that has since been merged into
     /// another gives that other one.
     pub fn conversation(&self, id: i64) -> Result<Option<Conversation>, ArchiveError> {
-        self.at_one_moment(|db| {
-            let survivor = db
-                .query_row(
-                    "SELECT coalesce(merged_into, conversation_id) FROM conversation
-                     WHERE conversation_id = ?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match survivor {
-                Some(id) => Ok(load(db, Some(id))?.pop()),
-                None => Ok(None),
-            }
+        self.at_one_moment(|db| match survivor(db, id)? {
+            Some(id) => Ok(load(db, Some(id))?.pop()),
+            None => Ok(None),
         })
     }
+}
+
+/// The conversation an id stands for now, if there is one.
+pub(super) fn survivor(db: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    db.query_row(
+        "SELECT coalesce(merged_into, conversation_id) FROM conversation
+         WHERE conversation_id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 fn load(db: &Connection, only: Option<i64>) -> rusqlite::Result<Vec<Conversation>> {
@@ -210,13 +214,13 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-struct People {
+pub(super) struct People {
     by_handle: HashMap<i64, i64>,
     by_id: HashMap<i64, Person>,
 }
 
 impl People {
-    fn load(db: &Connection) -> rusqlite::Result<Self> {
+    pub(super) fn load(db: &Connection) -> rusqlite::Result<Self> {
         let mut people = Self {
             by_handle: HashMap::new(),
             by_id: HashMap::new(),
@@ -262,6 +266,14 @@ impl People {
         self.by_id.get(self.by_handle.get(&handle)?)
     }
 
+    pub(super) fn sender(&self, is_from_me: bool, handle: Option<i64>) -> Sender {
+        if is_from_me {
+            return Sender::Me;
+        }
+        let person = handle.and_then(|handle| self.who(handle));
+        person.cloned().map_or(Sender::Unknown, Sender::Person)
+    }
+
     /// The people behind some handles, each once.
     fn of(&self, handles: &[i64]) -> Vec<Person> {
         let mut seen = HashSet::new();
@@ -276,13 +288,13 @@ impl People {
 
 /// The chats that make up a conversation.
 #[derive(Default)]
-struct Chats {
-    ids: Vec<i64>,
+pub(super) struct Chats {
+    pub(super) ids: Vec<i64>,
     /// Junk only if every chat is, so nothing real gets hidden.
     kind: Option<Kind>,
 }
 
-fn chats(db: &Connection, only: Option<i64>) -> rusqlite::Result<HashMap<i64, Chats>> {
+pub(super) fn chats(db: &Connection, only: Option<i64>) -> rusqlite::Result<HashMap<i64, Chats>> {
     let mut found: HashMap<i64, Chats> = HashMap::new();
     let mut statement = db.prepare(
         "SELECT conversation_id, chat_id, filter_status FROM chat
@@ -339,8 +351,8 @@ fn latest(db: &Connection, chats: &[i64], people: &People) -> rusqlite::Result<O
                 Ok(Last {
                     order: (row.get(1)?, row.get(0)?),
                     preview: Preview {
-                        sender: sender(row, people)?,
-                        content: content(db, row)?,
+                        sender: people.sender(row.get(2)?, row.get(3)?),
+                        content: content(db, row.get(0)?, None, row.get(4)?, row.get(5)?)?,
                     },
                 })
             })
@@ -356,60 +368,58 @@ fn latest(db: &Connection, chats: &[i64], people: &People) -> rusqlite::Result<O
     Ok(newest)
 }
 
-fn sender(row: &Row<'_>, people: &People) -> rusqlite::Result<Sender> {
-    if row.get(2)? {
-        return Ok(Sender::Me);
-    }
-    let person = row.get::<_, Option<i64>>(3)?.and_then(|h| people.who(h));
-    Ok(person.cloned().map_or(Sender::Unknown, Sender::Person))
-}
-
-fn content(db: &Connection, row: &Row<'_>) -> rusqlite::Result<PreviewContent> {
-    if row.get(4)? {
+/// What a message is, in short, or one bubble of it.
+pub(super) fn content(
+    db: &Connection,
+    message: i64,
+    part: Option<i64>,
+    is_unsent: bool,
+    text: Option<String>,
+) -> rusqlite::Result<PreviewContent> {
+    if is_unsent {
         return Ok(PreviewContent::Unsent);
     }
-    let text = row.get::<_, Option<String>>(5)?.map(|text| one_line(&text));
+    let text = text.map(|text| one_line(&text));
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         // Not cut in the query, where leading spaces would count too.
         let start = text.chars().take(PREVIEW_LENGTH).collect();
         return Ok(PreviewContent::Text(start));
     }
-    let message: i64 = row.get(0)?;
     // An app's own files say less than that it was an app.
     let is_app: bool = db
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM message_part WHERE message_id = ?1 AND kind = 'app')",
+            "SELECT EXISTS (SELECT 1 FROM message_part WHERE message_id = ?1 AND kind = 'app'
+                                AND (?2 IS NULL OR part_index = ?2))",
         )?
-        .query_row([message], |r| r.get(0))?;
+        .query_row(params![message, part], |r| r.get(0))?;
     if is_app {
         return Ok(PreviewContent::App);
     }
-    let file = db
-        .prepare_cached(
-            "SELECT a.media_kind, a.is_sticker, a.transfer_name, a.mime_type
-             FROM message_attachment ma JOIN attachment a USING (attachment_id)
-             WHERE ma.message_id = ?1
-             ORDER BY a.is_hidden, ma.part_index IS NULL, ma.part_index, a.attachment_id LIMIT 1",
+    // One that no bubble names may be this one's, if this one has none.
+    let first = files::of_message(db, None, message)?
+        .into_iter()
+        .filter(|(at, _)| part.is_none() || at.is_none() || *at == part)
+        .min_by_key(|(at, file)| (file.is_hidden, at.is_none()))
+        .map(|(_, file)| file);
+    let had_file = || {
+        db.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM message_part WHERE message_id = ?1
+                                AND kind = 'attachment' AND (?2 IS NULL OR part_index = ?2))",
         )?
-        .query_row([message], |r| {
-            let (kind, name): (String, Option<String>) = (r.get(0)?, r.get(2)?);
-            Ok(match kind.as_str() {
-                _ if r.get(1)? => PreviewContent::Sticker,
-                "image" => PreviewContent::Photo,
-                "video" => PreviewContent::Video,
-                "audio" if is_voice_note(name.as_deref(), r.get(3)?) => PreviewContent::VoiceNote,
-                "audio" => PreviewContent::Audio,
-                _ => PreviewContent::File(name),
-            })
-        })
-        .optional()?;
-    Ok(file.unwrap_or(PreviewContent::Unknown))
-}
-
-/// Messages records these as Core Audio files, which people don't usually send.
-fn is_voice_note(name: Option<&str>, mime_type: Option<String>) -> bool {
-    name.is_some_and(|name| name.to_lowercase().ends_with(".caf"))
-        || mime_type.is_some_and(|mime| mime.contains("x-caf"))
+        .query_row(params![message, part], |r| r.get(0))
+    };
+    Ok(match first {
+        None if had_file()? => PreviewContent::File(None),
+        None => PreviewContent::Unknown,
+        Some(file) => match file.kind {
+            FileKind::Photo => PreviewContent::Photo,
+            FileKind::Video => PreviewContent::Video,
+            FileKind::VoiceNote => PreviewContent::VoiceNote,
+            FileKind::Audio => PreviewContent::Audio,
+            FileKind::Sticker => PreviewContent::Sticker,
+            FileKind::Other => PreviewContent::File(file.name),
+        },
+    })
 }
 
 #[cfg(test)]

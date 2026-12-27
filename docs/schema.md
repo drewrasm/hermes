@@ -331,7 +331,8 @@ These need real data, and none blocks the schema:
 
 1. How large `payload_data` gets, and whether `message_raw` should be compressed.
 2. What `transfer_state` and `ck_sync_state` mean, and if they tell "in iCloud" from "gone" (#28).
-3. How Apple orders a reaction being added, switched and removed.
+3. ~~How Apple orders a reaction being added, switched and removed.~~ Checked on one Mac: it keeps one row per
+   person and bubble, and replaces it. A removal can be the only row left.
 4. Whether Apple's own row still holds the original text after an unsend.
 5. Whether a macOS upgrade changes chat guids on the same Mac. Newer Apple software may start them with
    `any;` instead of the service name, and sync would then see every chat as new (#11, #37).
