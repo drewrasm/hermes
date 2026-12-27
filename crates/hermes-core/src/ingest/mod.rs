@@ -155,9 +155,11 @@ pub enum IngestError {
     /// Everything but the attachment files was saved, and so were the files
     /// copied before this happened. The next run continues from there.
     Files(Box<IngestError>),
-    /// Something went wrong after we made a snapshot, which is still there.
+    /// Something went wrong after we made a snapshot, and it or a backup of it
+    /// is still there.
     AfterSnapshot {
-        path: PathBuf,
+        /// `None` if we deleted it.
+        path: Option<PathBuf>,
         /// False if Time Machine may have copied it.
         excluded_from_backups: bool,
         err: Box<IngestError>,
@@ -216,6 +218,20 @@ impl fmt::Display for IngestError {
 }
 
 impl std::error::Error for IngestError {}
+
+impl IngestError {
+    /// Add what is left of the snapshot we made, if anything.
+    pub(crate) fn after_snapshot(self, made: &Snapshot, deleted: bool) -> Self {
+        if deleted && made.excluded_from_backups {
+            return self;
+        }
+        Self::AfterSnapshot {
+            path: (!deleted).then(|| made.path.clone()),
+            excluded_from_backups: made.excluded_from_backups,
+            err: Box::new(self),
+        }
+    }
+}
 
 /// Where [`run`] puts the snapshots it makes, apart from those the user made.
 /// Each archive and source has its own folder, so that cleaning up after one
@@ -322,11 +338,6 @@ fn run_live(
         root,
         on_progress,
     );
-    let after_snapshot = |err| IngestError::AfterSnapshot {
-        path: made.path.clone(),
-        excluded_from_backups: made.excluded_from_backups,
-        err: Box::new(err),
-    };
     match result {
         Ok(mut report) => {
             report.snapshot_backed_up = !made.excluded_from_backups;
@@ -341,12 +352,10 @@ fn run_live(
         // the drive may be full.
         Err(err @ IngestError::Files(_)) => {
             remove_older_snapshots(folder, &made.path);
-            match fs::remove_file(&made.path) {
-                Ok(()) => Err(err),
-                Err(_) => Err(after_snapshot(err)),
-            }
+            let deleted = fs::remove_file(&made.path).is_ok();
+            Err(err.after_snapshot(&made, deleted))
         }
-        Err(err) => Err(after_snapshot(err)),
+        Err(err) => Err(err.after_snapshot(&made, false)),
     }
 }
 

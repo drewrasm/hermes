@@ -155,7 +155,7 @@ impl Run<'_> {
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             match row.get::<_, Option<String>>(1) {
-                Ok(Some(guid)) => {
+                Ok(Some(guid)) if !guid.is_empty() => {
                     self.chats.insert(row.get(0)?, guid);
                 }
                 _ => self.report.problem("chat", "guid: missing"),
@@ -1129,7 +1129,8 @@ pub(crate) fn attachment_guids(src: &Connection) -> rusqlite::Result<HashMap<i64
             let message: Option<String> = src
                 .prepare_cached("SELECT guid FROM message WHERE ROWID = ?1")?
                 .query_row([message], |r| r.get(0))
-                .optional()?;
+                .optional()?
+                .flatten();
             if let Some(message) = message {
                 guids.insert(rowid, format!("hermes:{message}:{position}"));
             }

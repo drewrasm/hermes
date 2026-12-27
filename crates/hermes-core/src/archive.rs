@@ -147,8 +147,9 @@ impl Archive {
         Self::opened(db, folder, lock)
     }
 
-    /// Open an archive only to look at it. Never creates, upgrades or changes
-    /// one, but keeps others from writing to it while it is open.
+    /// Open an archive only to look at it. Never creates or upgrades one, or
+    /// changes what is saved in it, but keeps others from writing to it while it
+    /// is open. SQLite may still undo what an interrupted run left half done.
     pub fn open_to_read(folder: &Path) -> Result<Self, ArchiveError> {
         let missing = || ArchiveError::Missing(folder.to_path_buf());
         let io = |err: io::Error| match err.kind() {
@@ -162,6 +163,12 @@ impl Archive {
         if !found.join(DATABASE_NAME).try_exists().map_err(io)? {
             return Err(missing());
         }
+        // SQLite could change the file just by opening it.
+        let database = found.join(DATABASE_NAME);
+        schema::check_header(&database).map_err(|err| match err {
+            SchemaError::Io(err) => ArchiveError::Io(database, err),
+            err => err.into(),
+        })?;
         let (lock, locked) = lock_folder(&found)?;
         // Not opened read-only: SQLite may first have to undo what a killed run
         // left half done.
@@ -365,6 +372,22 @@ mod tests {
             Err(ArchiveError::Schema(SchemaError::OutOfDate))
         ));
         assert_eq!(fs::metadata(folder.join(DATABASE_NAME)).unwrap().len(), 0);
+
+        // Someone else's.
+        let other = folder.join(DATABASE_NAME);
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (a)")
+            .unwrap();
+        for content in [fs::read(&other).unwrap(), b"not a database".to_vec()] {
+            fs::write(&other, &content).unwrap();
+            assert!(matches!(
+                Archive::open_to_read(&folder),
+                Err(ArchiveError::Schema(SchemaError::NotHermes))
+            ));
+            assert_eq!(fs::read(&other).unwrap(), content);
+        }
+        fs::remove_file(&other).unwrap();
 
         drop(Archive::open(&folder).unwrap());
         let archive = Archive::open_to_read(&folder).unwrap();

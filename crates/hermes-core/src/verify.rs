@@ -1,5 +1,5 @@
 //! Verify: check that everything in this Mac's Messages database is in the
-//! archive (#10). Never changes the archive.
+//! archive (#10). Never changes what is in the archive.
 //!
 //! It reads the source itself and compares it with what was saved, rather than
 //! trusting what ingest reported. What it shares with ingest is how a row is
@@ -48,8 +48,8 @@ pub struct Counts {
     pub missing: u64,
     /// Different, probably because it changed after the last ingest.
     pub changed: u64,
-    /// Different, though ingest read this very version, or not where the app
-    /// looks for it.
+    /// Different, though ingest read this very version, or not as
+    /// the app needs it.
     pub wrong: u64,
     /// Apple's row has no guid, so there is nothing to save it under.
     pub no_guid: u64,
@@ -103,8 +103,8 @@ impl Report {
 
 /// Compare everything in `input` with the archive.
 ///
-/// A snapshot we make is always deleted again. If that failed after another
-/// error, that is an [`IngestError::AfterSnapshot`].
+/// A snapshot we make is always deleted again. An error that leaves it, or a
+/// backup of it, is an [`IngestError::AfterSnapshot`].
 pub fn run(
     archive: &Archive,
     input: &Input,
@@ -144,12 +144,7 @@ fn run_live(
             report.leftover_snapshot = (!deleted).then_some(made.path);
             Ok(report)
         }
-        Err(err) if deleted => Err(err),
-        Err(err) => Err(IngestError::AfterSnapshot {
-            path: made.path,
-            excluded_from_backups: made.excluded_from_backups,
-            err: Box::new(err),
-        }),
+        Err(err) => Err(err.after_snapshot(&made, deleted)),
     }
 }
 
@@ -187,7 +182,9 @@ fn check(
     let mut statement = src.prepare("SELECT ROWID, guid FROM chat")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        if let Ok(Some(guid)) = row.get::<_, Option<String>>(1) {
+        if let Ok(Some(guid)) = row.get::<_, Option<String>>(1)
+            && !guid.is_empty()
+        {
             chat_guids.insert(row.get(0)?, guid);
         }
     }
@@ -231,7 +228,8 @@ fn handles(src: &Connection) -> Result<HashMap<i64, (String, String)>, IngestErr
 struct Place {
     apple: &'static shape::Table,
     /// Its row, blobs in the order of [`shape::Table::blobs`], when it was
-    /// captured, whether it parsed, and whether the app can find it.
+    /// captured, whether it parsed, and whether the tables the app reads have it
+    /// with the same links.
     lookup: &'static str,
     /// Apple's highest ROWID that a source gave us.
     highest: &'static str,
@@ -240,8 +238,29 @@ struct Place {
 const MESSAGE: Place = Place {
     apple: &shape::MESSAGE,
     lookup: "SELECT w.row_json, r.source_as_of_ms, w.parse_error IS NULL,
-                    EXISTS (SELECT 1 FROM message m WHERE m.guid = w.guid)
-                        OR EXISTS (SELECT 1 FROM reaction x WHERE x.guid = w.guid),
+                    EXISTS (
+                        SELECT 1 FROM message m
+                        WHERE m.guid = w.guid AND m.handle_id IS w.handle_id
+                          AND m.chat_id IS (
+                              SELECT min(c.chat_id) FROM message_chat_raw l
+                              JOIN chat c ON c.guid = l.chat_guid WHERE l.message_guid = w.guid)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM message_attachment_raw l
+                              JOIN attachment a ON a.guid = l.attachment_guid
+                              WHERE l.message_guid = w.guid AND NOT EXISTS (
+                                  SELECT 1 FROM message_attachment s
+                                  WHERE s.message_id = m.message_id
+                                    AND s.attachment_id = a.attachment_id)))
+                    OR EXISTS (
+                        SELECT 1 FROM reaction x
+                        WHERE x.guid = w.guid AND x.handle_id IS w.handle_id
+                          AND x.chat_id IS (
+                              SELECT min(c.chat_id) FROM message_chat_raw l
+                              JOIN chat c ON c.guid = l.chat_guid WHERE l.message_guid = w.guid)
+                          AND (x.kind != 'sticker' OR x.attachment_id IS (
+                              SELECT min(a.attachment_id) FROM message_attachment_raw l
+                              JOIN attachment a ON a.guid = l.attachment_guid
+                              WHERE l.message_guid = w.guid))),
                     w.attributed_body, w.message_summary_info, w.payload_data
              FROM message_raw w JOIN ingest_run r ON r.run_id = w.captured_run_id
              WHERE w.guid = ?1",
@@ -252,7 +271,9 @@ const MESSAGE: Place = Place {
 const CHAT: Place = Place {
     apple: &shape::CHAT,
     lookup: "SELECT w.row_json, r.source_as_of_ms, w.parse_error IS NULL,
-                    EXISTS (SELECT 1 FROM chat c WHERE c.guid = w.guid), w.properties
+                    EXISTS (SELECT 1 FROM chat c
+                            WHERE c.guid = w.guid AND c.conversation_id IS NOT NULL),
+                    w.properties
              FROM chat_raw w JOIN ingest_run r ON r.run_id = w.captured_run_id
              WHERE w.guid = ?1",
     highest: "SELECT max(row_json ->> 'ROWID') FROM chat_raw w
@@ -276,7 +297,7 @@ struct Saved {
     blobs: Vec<Option<Vec<u8>>>,
     as_of_ms: i64,
     understood: bool,
-    /// It is in the tables the app reads.
+    /// The tables the app reads have it, with the same links.
     shown: bool,
 }
 
@@ -362,15 +383,16 @@ impl Verify<'_> {
             };
 
             let mut differs = differences(MESSAGE.apple, &raw, &saved);
-            for column in ["handle_id", "other_handle"] {
-                let handle = row.get::<_, Option<i64>>(column).unwrap_or(None);
-                if !self.same_handle(&guid, column, handle)? {
-                    differs.push(format!("message.{column}: person"));
-                }
-            }
             let kept = !differs.is_empty() && self.better(rowid, &raw, &guid)?;
             if kept {
                 differs.clear();
+            } else {
+                for column in ["handle_id", "other_handle"] {
+                    let handle = row.get::<_, Option<i64>>(column).unwrap_or(None);
+                    if !self.same_handle(&guid, column, handle)? {
+                        differs.push(format!("message.{column}: person"));
+                    }
+                }
             }
 
             // Links are only ever added, whichever version we kept.
@@ -589,7 +611,7 @@ impl Verify<'_> {
     ) {
         let lost = saved.understood && !saved.shown;
         if lost {
-            differs.push(format!("{}: not where the app looks", place.apple.name));
+            differs.push(format!("{}: not as the app needs it", place.apple.name));
         }
         if !saved.understood {
             counts.not_understood += 1;
@@ -637,27 +659,35 @@ impl Verify<'_> {
         guid: &str,
         unlinked: &[i64],
     ) -> Result<HashSet<i64>, IngestError> {
-        let unsent = store::stored_message(self.db, guid)?
-            .is_some_and(|stored| stored.rank.unsent || stored.rank.unsent_parts > 0);
-        if !unsent {
-            return Ok(HashSet::new());
+        match store::stored_message(self.db, guid)?.map(|stored| stored.rank) {
+            Some(rank) if rank.unsent => return Ok(unlinked.iter().copied().collect()),
+            Some(rank) if rank.unsent_parts > 0 => {}
+            _ => return Ok(HashSet::new()),
         }
-        let all = || unlinked.iter().copied().collect();
-        // Taken back since this version, or we can't read this version.
-        if self.better(rowid, raw, guid)? {
-            return Ok(all());
-        }
-        let Ok(parsed) = store::parse_row(self.src, rowid)? else {
+        // The bubbles that were unsent in our version.
+        let gone: HashSet<usize> = self
+            .db
+            .prepare_cached(
+                "SELECT part_index FROM message m JOIN message_part p USING (message_id)
+                 WHERE m.guid = ?1 AND p.kind = 'unsent'",
+            )?
+            .query_map([guid], |r| r.get::<_, i64>(0))?
+            .map(|part| part.map(|part| part as usize))
+            .collect::<Result<_, _>>()?;
+        let parsed = match &raw.problem {
+            Some(_) => return Ok(HashSet::new()),
+            None => store::parse_row(self.src, rowid)?,
+        };
+        let Ok(Content::Message(body)) = parsed.map(|parsed| parsed.content) else {
             return Ok(HashSet::new());
         };
-        let Content::Message(body) = &parsed.content else {
-            return Ok(HashSet::new());
-        };
-        // Those still in a bubble should have been kept.
+        // Those in any other bubble should have been kept.
         let remaining: HashSet<&String> = body
             .parts
             .iter()
-            .flat_map(|part| &part.attachment_guids)
+            .enumerate()
+            .filter(|(part, _)| !gone.contains(part))
+            .flat_map(|(_, part)| &part.attachment_guids)
             .collect();
         Ok(unlinked
             .iter()

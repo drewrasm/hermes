@@ -81,10 +81,10 @@ Newest first. Each one says what we chose, why, and what we rejected.
 ### 2026-12-27: Verify (#10)
 
 - **Compares with a fresh snapshot**, always deleted afterwards, or one passed with `--snapshot`, never deleted. **Why**: it checks the messages as they are now. Giving ingest and verify the same file makes the comparison exact. **Rejected**: keeping ingest's snapshot (a full copy of the messages, and an older moment); running ingest first (a check shouldn't change what it checks).
-- **Compares Apple's whole row, not only its guid**, plus its people, chats and attachments, and that it is in the tables the app reads. **Rejected**: guids only (misses wrong content); parsing everything again (repeats the parser's own mistakes).
+- **Compares Apple's whole row, not only its guid**, plus its people, chats and attachments, and that the tables the app reads have it with the same links. **Rejected**: guids only (misses wrong content); parsing everything again (repeats the parser's own mistakes).
 - **A better version in the archive is fine**, by ingest's own rule for which one to keep. Anything else that is absent or different fails, sorted into "probably new since the last ingest" and "unexplained". If ingest read the same snapshot, everything is unexplained.
 - **A row we saved but don't understand passes**, with a count: Apple's row is safe. One without a guid can't be saved, so it fails.
-- **Plain verify never changes the archive.** It also doesn't save its result yet. **Later**: a table for it, once the app shows it.
+- **Plain verify never changes what is in the archive.** If an ingest was interrupted, SQLite first undoes its unfinished changes. Verify also doesn't save its result yet. **Later**: a table for it, once the app shows it.
 
 ### 2026-12-25: Ingest (#9)
 

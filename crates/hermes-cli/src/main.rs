@@ -65,7 +65,7 @@ enum Command {
     },
     /// Check that every message on this Mac is in a Hermes archive.
     ///
-    /// Never changes the archive. Attachment files aren't checked yet. Fails if
+    /// Never changes what is in the archive. Attachment files aren't checked yet. Fails if
     /// anything is missing or different.
     Verify {
         /// Folder of the archive
@@ -232,11 +232,13 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
                 ..
             } = &err
             {
-                eprintln!(
-                    "The snapshot, an unencrypted copy of your messages, is still at {}. \
-                     The next successful run deletes it.",
-                    path.display()
-                );
+                if let Some(path) = path {
+                    eprintln!(
+                        "The snapshot, an unencrypted copy of your messages, is still at {}. \
+                         The next successful run deletes it.",
+                        path.display()
+                    );
+                }
                 if !excluded_from_backups {
                     warn_backed_up();
                 }
@@ -324,7 +326,9 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac) -> ExitCode {
                 ..
             } = &err
             {
-                warn_leftover(path);
+                if let Some(path) = path {
+                    warn_leftover(path);
+                }
                 if !excluded_from_backups {
                     warn_backed_up();
                 }
@@ -369,10 +373,10 @@ fn summarize_verify(report: &verify::Report) {
     if let Some(path) = &report.leftover_snapshot {
         warn_leftover(path);
     }
+    println!("Attachment files were not checked.");
     if report.is_complete() {
         println!(
-            "Messages verified: everything in this Messages database is in the archive.\n\
-             Attachment files were not checked. Your iPhone or iCloud may have more, so don't \
+            "Messages verified: everything in this Messages database is in the archive. Your iPhone or iCloud may have more, so don't \
              delete anything yet."
         );
     } else {

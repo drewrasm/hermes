@@ -877,7 +877,10 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
             &world.root,
             &mut |_| {},
         );
-        let Err(IngestError::AfterSnapshot { path, .. }) = result else {
+        let Err(IngestError::AfterSnapshot {
+            path: Some(path), ..
+        }) = result
+        else {
             panic!("{result:?}");
         };
         // The first may have messages the second no longer does.

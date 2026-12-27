@@ -167,16 +167,20 @@ fn a_damaged_archive_does_not_pass() {
         ),
         (
             "DELETE FROM message WHERE message_id = 1",
-            "message: not where the app looks",
+            "message: not as the app needs it",
         ),
-        ("DELETE FROM reaction", "message: not where the app looks"),
+        ("DELETE FROM reaction", "message: not as the app needs it"),
     ] {
         let mut world = world();
         world.read(1000);
         world.break_archive(sql);
         let report = world.verify(1000);
         assert_eq!(report.messages.wrong, 1, "{sql}");
-        assert_eq!(differences_of(&report.messages), [what], "{sql}");
+        assert!(
+            differences_of(&report.messages).contains(&what),
+            "{sql}: {:?}",
+            report.messages.differences
+        );
         assert!(report.chats.is_complete() && report.attachments.is_complete());
     }
     for (sql, what) in [
@@ -186,7 +190,7 @@ fn a_damaged_archive_does_not_pass() {
         ),
         (
             format!("DELETE FROM chat WHERE guid = {other}"),
-            "chat: not where the app looks",
+            "chat: not as the app needs it",
         ),
     ] {
         let mut world = world();
@@ -284,6 +288,98 @@ fn a_remaining_photo_is_missed() {
         (report.attachments.missing, report.attachments.unsent),
         (1, 0)
     );
+    // Nor is having read a newer snapshot.
+    let report = world.verify(500);
+    assert!(!report.is_complete());
+    assert_eq!(report.attachments.unsent, 0);
+}
+
+/// Apple shows the photo again, but the archive knows it was taken back.
+#[test]
+fn a_photo_unsent_in_the_archive_only_is_not_missed() {
+    let mut world = World::new();
+    world.photo_message();
+    world.unsend(&[0]);
+    world.read(1000);
+    world
+        .apple
+        .execute(
+            "UPDATE message SET date_edited = 0, message_summary_info = NULL,
+                                attributedBody = ?1",
+            [bytes(PHOTO_AND_LINK)],
+        )
+        .unwrap();
+    let report = world.verify(2000);
+    assert!(report.is_complete(), "{report:#?}");
+    assert_eq!((report.messages.kept, report.attachments.unsent), (1, 1));
+}
+
+#[test]
+fn links_the_app_reads_are_checked() {
+    for sql in [
+        "UPDATE message SET chat_id = NULL WHERE message_id = 1",
+        "UPDATE message SET chat_id = 3 WHERE message_id = 1",
+        "UPDATE message SET handle_id = NULL WHERE message_id = 1",
+        "UPDATE reaction SET chat_id = NULL",
+        "UPDATE reaction SET handle_id = 3",
+        "DELETE FROM message_attachment",
+    ] {
+        let mut world = world();
+        world.read(1000);
+        world.break_archive(sql);
+        // Whatever Apple has done since, this is our own mistake.
+        for as_of in [500, 1000, 2000] {
+            let messages = world.verify(as_of).messages;
+            assert_eq!((messages.wrong, messages.changed), (1, 0), "{sql}");
+            assert_eq!(
+                differences_of(&messages),
+                ["message: not as the app needs it"]
+            );
+        }
+    }
+    let mut world = world();
+    world.read(1000);
+    world.break_archive("UPDATE chat SET conversation_id = NULL WHERE chat_id = 3");
+    assert_eq!(world.verify(1000).chats.wrong, 1);
+}
+
+#[test]
+fn a_newer_look_does_not_excuse_the_wrong_person() {
+    let mut world = world();
+    world.read(1000);
+    world.break_archive(
+        "UPDATE message_raw SET handle_id = 3 WHERE raw_id = 1;
+         UPDATE message SET handle_id = 3 WHERE message_id = 1;",
+    );
+    let report = world.verify(500);
+    assert!(!report.is_complete());
+    assert_eq!(
+        differences_of(&report.messages),
+        ["message.handle_id: person"]
+    );
+}
+
+#[test]
+fn an_empty_chat_guid_is_no_guid() {
+    let mut world = world();
+    world.apple("INSERT INTO chat (guid, chat_identifier, service_name) VALUES ('', 'x', 'SMS');");
+    let report = world.read(1000);
+    assert_eq!(report.problems["chat.guid: missing"], 1);
+    let chats = world.verify(1000).chats;
+    assert_eq!((chats.no_guid, chats.wrong), (1, 0));
+}
+
+/// Neither the attachment nor its message says what to call it.
+#[test]
+fn an_attachment_of_a_message_without_a_guid_is_reported() {
+    let mut world = World::new();
+    world.apple(
+        "INSERT INTO message (ROWID, date) VALUES (1, 1);
+         INSERT INTO attachment (ROWID) VALUES (1);
+         INSERT INTO message_attachment_join VALUES (1, 1);",
+    );
+    assert_eq!(world.read(1000).problems["attachment.guid: missing"], 1);
+    assert_eq!(world.verify(1000).attachments.no_guid, 1);
 }
 
 #[test]
