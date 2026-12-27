@@ -59,7 +59,7 @@ pub struct Message {
     pub subject: Option<String>,
     /// The bubbles. Empty unless `kind` is `Message`.
     pub parts: Vec<Part>,
-    /// Files that no bubble names.
+    /// Files that no bubble names. Empty for events and unknown messages.
     pub other_files: Vec<File>,
     pub links: Vec<Link>,
     pub reply_to: Option<ReplyTo>,
@@ -83,6 +83,7 @@ pub struct Part {
     pub index: i64,
     pub kind: PartKind,
     pub text: Option<String>,
+    /// Empty for a `File` if we have no record of it, such as expired audio.
     pub files: Vec<File>,
     pub is_edited: bool,
     /// What it said before, oldest first.
@@ -97,6 +98,8 @@ pub struct Part {
 pub enum PartKind {
     Text,
     File,
+    /// A web address with a preview. See [`Message::links`].
+    Link,
     /// From an iMessage app, such as a poll or a payment.
     App,
     Unsent,
@@ -139,7 +142,8 @@ pub struct Link {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyTo {
-    /// Which bubble of the original.
+    /// Which bubble of the original, by [`Part::index`]. If it has no such
+    /// bubble, the reply counts for its first one.
     pub part: i64,
     /// `None` if we don't have it.
     pub original: Option<Quote>,
@@ -151,6 +155,9 @@ pub struct Quote {
     pub sender: Sender,
     pub content: PreviewContent,
 }
+
+/// More than anyone needs on a page.
+const MOST_MESSAGES: usize = 100_000;
 
 /// When a message was sent, and its id for those sent at the same time.
 type Position = (i64, i64);
@@ -180,7 +187,7 @@ impl Reader {
                         .collect()
                 }
             };
-            let Some(page) = find(db, &chats, start, limit.max(1))? else {
+            let Some(page) = find(db, &chats, start, limit.clamp(1, MOST_MESSAGES))? else {
                 return Ok(None);
             };
             let people = People::load(db)?;
@@ -325,6 +332,12 @@ fn load(db: &Connection, folder: &Path, people: &People, id: i64) -> rusqlite::R
         };
         if kind == MessageKind::Message {
             message.parts = parts(db, id, row.get(10)?, row.get(11)?)?;
+            if !message.links.is_empty() {
+                // An app's bubble has no links of its own, so it's a preview.
+                for part in message.parts.iter_mut().filter(|p| p.kind == PartKind::App) {
+                    part.kind = PartKind::Link;
+                }
+            }
             add_files(db, folder, &mut message)?;
             add_reactions(db, folder, people, &mut message)?;
             add_reply_counts(db, &mut message)?;
@@ -372,6 +385,11 @@ fn parts(
             None => PartKind::Unknown,
         };
         parts.push(part(0, kind, text, false));
+    } else if let [only] = &mut parts[..]
+        && only.kind == PartKind::App
+    {
+        // The words of an app or link are only saved with the whole message.
+        only.text = only.text.take().or(text);
     }
     let mut statement = db.prepare_cached(
         "SELECT part_index, edited_at_ms, text FROM message_revision
@@ -408,6 +426,21 @@ fn add_files(db: &Connection, folder: &Path, message: &mut Message) -> rusqlite:
     {
         part.kind = PartKind::File;
         part.files.append(&mut message.other_files);
+    }
+    // The body may only say that there is a file. With one of each, it's clear
+    // which; Apple's order isn't reliable enough to match more.
+    let mut nameless = message
+        .parts
+        .iter_mut()
+        .filter(|part| part.kind == PartKind::File && part.files.is_empty());
+    if let (Some(part), None) = (nameless.next(), nameless.next()) {
+        let (mut shown, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut message.other_files)
+            .into_iter()
+            .partition(|file| !file.is_hidden);
+        if shown.len() == 1 {
+            part.files.append(&mut shown);
+        }
+        message.other_files = shown.into_iter().chain(hidden).collect();
     }
     Ok(())
 }
@@ -509,7 +542,7 @@ fn reply_to(
         .prepare_cached(
             "SELECT m.message_id, m.is_from_me, m.handle_id, p.part_index,
                     m.is_unsent OR coalesce(p.kind = 'unsent', 0),
-                    iif(p.part_index IS NULL, coalesce(m.text, m.subject), p.text)
+                    iif(p.part_index IS NULL OR p.kind = 'app', coalesce(m.text, m.subject), p.text)
              FROM message m
              LEFT JOIN message_part p ON p.message_id = m.message_id AND p.part_index = ?2
              WHERE m.guid = ?1",

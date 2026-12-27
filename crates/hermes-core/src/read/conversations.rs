@@ -395,12 +395,21 @@ pub(super) fn content(
     if is_app {
         return Ok(PreviewContent::App);
     }
+    // One that no bubble names may be this one's, if this one has none.
     let first = files::of_message(db, None, message)?
         .into_iter()
-        .filter(|(at, _)| part.is_none() || *at == part)
-        .map(|(_, file)| file)
-        .min_by_key(|file| file.is_hidden);
+        .filter(|(at, _)| part.is_none() || at.is_none() || *at == part)
+        .min_by_key(|(at, file)| (file.is_hidden, at.is_none()))
+        .map(|(_, file)| file);
+    let had_file = || {
+        db.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM message_part WHERE message_id = ?1
+                                AND kind = 'attachment' AND (?2 IS NULL OR part_index = ?2))",
+        )?
+        .query_row(params![message, part], |r| r.get(0))
+    };
     Ok(match first {
+        None if had_file()? => PreviewContent::File(None),
         None => PreviewContent::Unknown,
         Some(file) => match file.kind {
             FileKind::Photo => PreviewContent::Photo,

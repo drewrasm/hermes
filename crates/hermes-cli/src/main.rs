@@ -372,9 +372,20 @@ fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
         line(&format!("Subject: {subject}"))?;
     }
     for part in &m.parts {
-        print_part(&mut line, part)?;
+        // The address is printed with its title below.
+        let is_address = |text: &String| m.links.iter().any(|link| link.url == text.trim());
+        print_part(&mut line, part, !part.text.as_ref().is_some_and(is_address))?;
     }
-    for file in m.other_files.iter().filter(|file| !file.is_hidden) {
+    let mut others = m
+        .other_files
+        .iter()
+        .filter(|file| !file.is_hidden)
+        .peekable();
+    let lacks_file = |part: &Part| part.kind == PartKind::File && part.files.is_empty();
+    if others.peek().is_none() && m.parts.iter().any(lacks_file) {
+        line("[a file that isn't in the archive]")?;
+    }
+    for file in others {
         line(&describe_file(file))?;
     }
     for link in &m.links {
@@ -384,15 +395,20 @@ fn print_message(out: &mut impl Write, m: &Message) -> io::Result<()> {
     Ok(())
 }
 
-fn print_part(line: &mut impl FnMut(&str) -> io::Result<()>, part: &Part) -> io::Result<()> {
+fn print_part(
+    line: &mut impl FnMut(&str) -> io::Result<()>,
+    part: &Part,
+    with_text: bool,
+) -> io::Result<()> {
     for file in part.files.iter().filter(|file| !file.is_hidden) {
         line(&describe_file(file))?;
     }
-    for text in part.text.iter().flat_map(|text| text.lines()) {
+    let text = part.text.iter().filter(|_| with_text);
+    for text in text.flat_map(|text| text.lines()) {
         line(text)?;
     }
     match part.kind {
-        PartKind::Text | PartKind::File => {}
+        PartKind::Text | PartKind::File | PartKind::Link => {}
         PartKind::App => line("[special message]")?,
         PartKind::Unsent => line("[unsent]")?,
         PartKind::Unknown => line("[a message Hermes can't show yet]")?,

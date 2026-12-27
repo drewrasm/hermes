@@ -89,8 +89,9 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **Deleted messages stay where they were.** Those in Apple's Recently Deleted are marked; once they are gone from there, the mark goes too. **Why**: a message that left a device may only have moved to iCloud. **Rejected**: marking all of them; hiding them.
 - **What we can't show yet keeps its place**, as an event or an unknown message. **Why**: nothing disappears silently. **Rejected**: leaving them out until #50 and #54.
 - **Messages in no chat have their own list.** **Rejected**: guessing the conversation from the sender (a group message could end up in a private chat).
-- **Of each person's reactions to a bubble, the last one counts**, and every sticker stays until a sticker is removed. **Why**: Apple keeps one row per person and replaces it; we keep the replaced ones. **Limit**: replacing a sticker *reaction* with another kind shows both.
+- **Of each person's reactions to a bubble, the last one counts**, and every sticker stays until a sticker is removed. **Why**: Apple keeps one row per person and replaces it; we keep the replaced ones. **Limit**: we don't save whether a sticker was placed on the bubble or used as a reaction, so changing a sticker reaction can show both, and removing one can hide a placed sticker.
 - **Failed and scheduled messages come with #50**, which changes the same part of ingest. Until then a failed message looks like a sent one. Apple's "delivered" can't tell them apart: many messages that were sent never get it.
+- **A message shows in one conversation**, also if Apple links it to chats in several: the one ingest chose. **Why**: none were found on the one Mac checked. **Later**: show it in each, if they turn up.
 - **Pages start from a message or a date**, not a page number. **Why**: a sync can add older messages while the app is open.
 
 ### 2026-12-27: iPhone backups (#38)

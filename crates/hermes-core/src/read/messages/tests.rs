@@ -317,6 +317,95 @@ fn what_cannot_be_shown_yet_keeps_its_place() {
 }
 
 #[test]
+fn links_and_apps_keep_their_words() {
+    let first = crate::ingest::tests::FIRST;
+    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let address = "https://x.y/ab";
+    let link = first.replace(&hex("lunch at nnon?"), &hex(address));
+    assert_ne!(link, first);
+    let mut world = World::new();
+    for (name, at, body, app) in [
+        (
+            "link",
+            10,
+            link.as_str(),
+            "com.apple.messages.URLBalloonProvider",
+        ),
+        ("app", 20, first, "com.example.app"),
+    ] {
+        world.message(name, 1, at, "");
+        world.body(name, body);
+        let update = "UPDATE message SET balloon_bundle_id = ?2 WHERE guid = ?1";
+        world.apple.execute(update, [&guid(name), app]).unwrap();
+    }
+    world.message("r1", 1, 30, "nice link");
+    world.reply("r1", "link", "0:0:14");
+    world.message("r2", 1, 40, "nice app");
+    world.reply("r2", "app", "0:0:14");
+    world.read(1000);
+    let found = world.sam();
+    let first = |at: usize| (found[at].parts[0].kind, found[at].parts[0].text.as_deref());
+    assert_eq!(first(0), (PartKind::Link, Some(address)));
+    assert_eq!(found[0].links[0].url, address);
+    assert_eq!(first(1), (PartKind::App, Some("lunch at nnon?")));
+    let quote = |at: usize| {
+        let reply = found[at].reply_to.clone().unwrap();
+        reply.original.unwrap().content
+    };
+    assert_eq!(quote(2), PreviewContent::Text(address.into()));
+    assert_eq!(quote(3), PreviewContent::Text("lunch at nnon?".into()));
+}
+
+#[test]
+fn a_file_the_body_does_not_name_is_still_shown() {
+    let mut world = World::new();
+    // Only Apple's placeholder says that there is a file.
+    world.message("old", 1, 10, "\u{FFFC}");
+    world.message("reply", 1, 20, "nice");
+    world.reply("reply", "old", "0:0:1");
+    world.read(1);
+    let look = |world: &World| {
+        let found = world.sam();
+        let quote = found[1].reply_to.clone().unwrap().original.unwrap();
+        (found[0].clone(), quote.content)
+    };
+    // No record of the file at all, like expired audio.
+    let (message, quote) = look(&world);
+    assert_eq!(message.parts[0].kind, PartKind::File);
+    assert!(message.parts[0].files.is_empty());
+    assert_eq!(quote, PreviewContent::File(None));
+
+    world.attachment("ATT-1", "x/p.jpg");
+    world.apple(
+        "UPDATE attachment SET mime_type = 'image/jpeg';
+         INSERT INTO message_attachment_join VALUES (1, 1);",
+    );
+    world.read(2);
+    let (message, quote) = look(&world);
+    assert_eq!(message.parts[0].files.len(), 1);
+    assert!(message.other_files.is_empty());
+    assert_eq!(quote, PreviewContent::Photo);
+
+    // With two, we can't tell which is which.
+    world.attachment("ATT-2", "x/q.jpg");
+    world.apple("INSERT INTO message_attachment_join VALUES (1, 2)");
+    world.read(3);
+    let (message, _) = look(&world);
+    assert!(message.parts[0].files.is_empty());
+    assert_eq!(message.other_files.len(), 2);
+}
+
+#[test]
+fn a_huge_limit_is_fine() {
+    let mut world = World::new();
+    world.message("a", 1, 10, "hi");
+    world.read(1000);
+    let place = world.conversation("+15550100");
+    let page = world.page(place, Start::Latest, usize::MAX).unwrap();
+    assert_eq!(page.messages.len(), 1);
+}
+
+#[test]
 fn deleted_messages_stay_and_only_recent_ones_are_marked() {
     let mut world = World::new();
     world.message("a", 1, 10, "keep");

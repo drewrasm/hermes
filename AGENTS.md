@@ -18,7 +18,7 @@ Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust
 - Key stored data on Apple `guid`s, never on ROWIDs or `imessage-database`'s computed group IDs.
 - Keep `imessage-database` and `crabapple` pinned to exact versions. Upgrading is its own PR.
 - When you make or change a decision, or a term's meaning changes, update `GLOSSARY.md` in the same PR.
-- CodeRabbit doesn't review this repo automatically. When a PR is ready, comment `@coderabbitai review` once. Fix what it finds and merge when CI passes; don't ask for a second review. Our plan allows about one review an hour.
+- CodeRabbit doesn't review this repo automatically. When a PR is ready, comment `@coderabbitai review` once. Fix what it finds and merge when CI passes; don't ask for a second review. Our plan allows about one review an hour. If a PR would have to wait for that, have a fresh agent that didn't write the code review it, fix what it finds, and merge when CI passes. Still ask CodeRabbit; if its findings come after the merge, fix them in a follow-up PR.
 - New open questions go on the board as issues (label `decision` or `backlog`), not as TODO comments.
 
 ## Commands
