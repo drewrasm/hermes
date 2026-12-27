@@ -254,7 +254,9 @@ pub(super) fn save_conversations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let people: HashMap<i32, i32> = pairs(tx, "SELECT handle_id, participant_id FROM handle")?
         .into_iter()
         .collect();
-    let links = canonical_chats(&pairs(tx, "SELECT chat_id, linked_chat_id FROM chat_link")?);
+    let mut links = pairs(tx, "SELECT chat_id, linked_chat_id FROM chat_link")?;
+    links.extend(chats_sharing_messages(tx)?);
+    let links = canonical_chats(&links);
 
     let mut labels = ChatToHandle::dedupe(&members, &links, &people, &chats);
     // Chats with neither members nor links get no label. Each stands alone.
@@ -333,6 +335,31 @@ pub(super) fn save_conversations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ])?;
     }
     Ok(())
+}
+
+/// Chats of different devices that have a message in common, which makes them the
+/// same chat (#37). A message that one device has in several chats doesn't say
+/// which of them it is.
+fn chats_sharing_messages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(i32, i32)>> {
+    let sources: i64 = tx.query_row("SELECT COUNT(*) FROM source", [], |r| r.get(0))?;
+    if sources < 2 {
+        return Ok(vec![]);
+    }
+    pairs(
+        tx,
+        "WITH shared AS (
+             SELECT l.message_guid FROM message_chat_raw l
+             JOIN chat_source s ON s.chat_guid = l.chat_guid
+             GROUP BY l.message_guid
+             HAVING COUNT(DISTINCT l.chat_guid) > 1 AND COUNT(*) = COUNT(DISTINCT s.source_id))
+         SELECT DISTINCT a.chat_id, b.chat_id
+         FROM shared
+         JOIN message_chat_raw x ON x.message_guid = shared.message_guid
+         JOIN message_chat_raw y ON y.message_guid = shared.message_guid
+         JOIN chat a ON a.guid = x.chat_guid
+         JOIN chat b ON b.guid = y.chat_guid
+         WHERE a.chat_id < b.chat_id",
+    )
 }
 
 fn pairs(tx: &Transaction<'_>, sql: &str) -> rusqlite::Result<Vec<(i32, i32)>> {

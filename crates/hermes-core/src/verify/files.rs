@@ -83,7 +83,9 @@ pub(super) fn check(
                 ours,
                 superseded: *superseded,
             }),
-            Err(Outcome::Missing(_)) if ours.is_some() => only_archived += 1,
+            Err(Outcome::Missing(_)) if ours.is_some() || saved_elsewhere(db, guid)? => {
+                only_archived += 1;
+            }
             Err(why) => note(why),
         }
     }
@@ -174,6 +176,18 @@ pub(super) fn check(
         }
     }
     Ok(counts)
+}
+
+/// Whether we have the file from another device.
+fn saved_elsewhere(db: &Connection, guid: &str) -> Result<bool, IngestError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM attachment a JOIN attachment o
+                   ON coalesce(o.same_as, o.attachment_id) = coalesce(a.same_as, a.attachment_id)
+                 WHERE a.guid = ?1 AND o.copy_status = 'stored')",
+        )?
+        .query_row([guid], |r| r.get(0))?)
 }
 
 /// Replace a damaged file with its original. False if it is still damaged.

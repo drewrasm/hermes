@@ -102,10 +102,9 @@ Two backups of one iPhone are one source at two times. Each `ingest_run` reads o
 `message_source`, `chat_source` and `attachment_source` hold `source_state`, `first_seen_run_id` and
 `last_seen_run_id` **per source**. No row means that source never had it.
 
-**Matching across devices**: message guids nearly always match between a Mac and an iPhone, so one
-message has a `message_source` row for each. Chat and attachment guids don't match, so until #37
-decides how to link them, the same chat or attachment from two devices is two rows, each present in
-one source.
+Message guids nearly always match between a Mac and an iPhone, so one message has a `message_source`
+row for each. Chat and attachment guids don't match, so the same chat or attachment from two devices is
+two rows, each present in one source. The next section says how they are linked.
 
 **Why**: a Mac may hold only part of the history, so messages can exist on the iPhone alone. With one
 state per message, a full read of the Mac would mark those `gone`.
@@ -118,13 +117,35 @@ state per message, a full read of the Mac would mark those `gone`.
 3. We keep one raw copy per guid, not one per source. One that parses beats one that doesn't, then
    unsent wins (all of it, then the most bubbles), then the latest edit, then the newest `source_as_of_ms`. The parsed rows come from that
    copy. Seeing the same copy again makes it as new as the last look.
-4. An attachment that is `stored` never goes back to `missing` or `unreadable`. Counting one as stored
-   because another device has the file needs #37 first.
+4. An attachment that is `stored` never goes back to `missing` or `unreadable`. One without a file counts
+   as stored if another device's row for the same item has it.
 
 **Rejected**: a raw copy per source (nearly doubles the raw data for messages both devices have, for
 little benefit).
 
 Reading iPhone backups isn't built yet (#38).
+
+## Matching across devices
+
+Both are worked out again from the archive at the end of every ingest, so they need no upkeep.
+
+**Chats**: two chats from different devices that share a message go in one conversation, whatever their
+names and members. This adds to the crate's rules, which already join most of them. A message that one
+device has in several chats is ignored here, because it doesn't say which of them is the same.
+
+**Attachments**: `attachment.same_as` points at the oldest row for the same item, never through a chain.
+An item is every row with the same `coalesce(same_as, attachment_id)`. Show one per item, and count it as
+saved if any of its rows is `stored`. For one message on two devices, attachments of the same kind match if:
+
+1. it is the only one on each device; or
+2. they have a name, or a size, that only one attachment has on each device; or
+3. they have the same name as others, equally many on both devices, and are in the same bubble.
+
+If the name points at one and the size at another, or an attachment of the message didn't parse, nothing
+is matched. **Why so strict**: a wrong match could report a missing photo as saved. An absent one only shows
+a duplicate, or a missing file that we have. **Rejected**: Apple's join order (wrong for most messages with
+several attachments); the bubble alone (wrong for about 1 in 20); two rows of one device (sending a photo
+twice is two items).
 
 ## Identity
 
@@ -144,7 +165,7 @@ Reading iPhone backups isn't built yet (#38).
 - To page through a conversation with several chats, run one ordered query per chat and join them
   with `UNION ALL ... ORDER BY ... LIMIT`. SQLite then merges them from the index. `chat_id IN (...)`
   sorts every message for each page.
-- `chat_link`: chats Apple itself says are the same (`chat_lookup`). `dedupe` takes one canonical
+- `chat_link`: chats Apple itself says are the same (`chat_lookup`). Chats that share a message are not in it. `dedupe` takes one canonical
   chat per linked set, so ingest collapses the pairs before calling it.
 - The crate's group ids change between runs, so we keep our own.
 

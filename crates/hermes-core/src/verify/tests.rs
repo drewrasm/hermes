@@ -780,3 +780,24 @@ fn repair_leaves_what_may_be_intact() {
         fs::remove_file(&blob).unwrap();
     }
 }
+
+#[test]
+fn a_file_saved_from_another_device_is_not_missing() {
+    let mut world = World::new();
+    world.photo_message();
+    world.read(1000);
+    let missing = |report: &Report| report.files.missing.values().sum::<u64>();
+    assert_eq!(missing(&world.verify(1000)), 1);
+
+    // The other device has the file. Then look at the first one again.
+    let apple = world.dir.path().join("apple.db");
+    let first = std::fs::read(&apple).unwrap();
+    world.other_device();
+    let photo = world.file("x/p.heic", "a photo");
+    world.try_read("name:b", 500).unwrap();
+    std::fs::remove_file(photo).unwrap();
+    std::fs::write(&apple, first).unwrap();
+    let report = world.verify(1000);
+    assert_eq!((missing(&report), report.files.only_archived), (0, 1));
+    assert_eq!(report.verdict(), Verdict::Verified);
+}

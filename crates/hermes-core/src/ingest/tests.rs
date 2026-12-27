@@ -243,6 +243,34 @@ impl World {
         );
     }
 
+    /// Make `apple.db` another device's: the same messages, but its own chat and
+    /// attachment guids.
+    pub(crate) fn other_device(&self) {
+        self.apple("UPDATE chat SET guid = 'any-' || guid;");
+        let theirs = |bytes: Vec<u8>| -> Vec<u8> {
+            let (old, new) = (b"ATT-PHOTO", b"PHN-PHOTO");
+            match bytes.windows(old.len()).position(|w| w == old) {
+                Some(at) => [&bytes[..at], new, &bytes[at + new.len()..]].concat(),
+                None => bytes,
+            }
+        };
+        let bodies: Vec<(i64, Vec<u8>)> = self
+            .apple
+            .prepare("SELECT ROWID, attributedBody FROM message WHERE attributedBody NOT NULL")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (id, body) in bodies {
+            let update = "UPDATE message SET attributedBody = ?2 WHERE ROWID = ?1";
+            self.apple
+                .execute(update, params![id, theirs(body)])
+                .unwrap();
+        }
+        self.apple("UPDATE attachment SET guid = 'PHN' || substr(guid, 4);");
+    }
+
     pub(crate) fn try_read(&mut self, mac: &str, as_of: i64) -> Result<Report, IngestError> {
         let path = self.dir.path().join("apple.db");
         save(
@@ -1184,6 +1212,110 @@ fn trouble_with_the_archive_keeps_the_messages_and_finished_files() {
     assert_eq!(world.status("TWO"), "stored");
 }
 
+#[test]
+fn an_attachment_on_two_devices_is_one_item() {
+    let mut world = World::new();
+    world.photo_message();
+    let first = world.read(1000);
+    assert_eq!(first.attachments_stored, 0);
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM v_attachment_problem"),
+        1
+    );
+
+    // Older, so the message we keep is still the first device's.
+    world.other_device();
+    world.file("x/p.heic", "a photo");
+    let second = world.try_read("name:b", 500).unwrap();
+    assert_eq!(second.attachments_stored, 1);
+    assert_eq!(
+        world.all(
+            "SELECT concat_ws(' ', a.guid, o.guid, part_index) FROM attachment a
+             JOIN message_attachment USING (attachment_id)
+             LEFT JOIN attachment o ON o.attachment_id = a.same_as ORDER BY a.attachment_id"
+        ),
+        ["ATT-PHOTO 0", "PHN-PHOTO ATT-PHOTO 0"]
+    );
+    // One device's file is enough.
+    assert_eq!(
+        world.get::<i64>("SELECT COUNT(*) FROM v_attachment_problem"),
+        0
+    );
+
+    // The first device still has no file, and the match stays.
+    fs::remove_file(world.dir.path().join("Messages/Attachments/x/p.heic")).unwrap();
+    let again = world.try_read("name:b", 3000).unwrap();
+    assert_eq!(again.attachments_stored, 1);
+    assert_eq!(world.get::<i64>("SELECT COUNT(same_as) FROM attachment"), 1);
+}
+
+/// The copy we keep names only the attachments of the device it is from.
+#[test]
+fn unsending_a_bubble_keeps_what_the_other_device_has_in_the_rest() {
+    let unsend = |part: i64| {
+        let mut world = World::new();
+        world.photo_message();
+        world.file("x/p.heic", "a photo");
+        world.read(1000);
+        world.other_device();
+        if part == 0 {
+            world.body("photo", TEXT_ONLY);
+        }
+        world
+            .apple
+            .execute(
+                "UPDATE message SET date_edited = ?1, message_summary_info = ?2",
+                params![date(60), edit_summary(2, &[], &[part])],
+            )
+            .unwrap();
+        world.try_read("name:b", 2000).unwrap();
+        world.all("SELECT guid FROM attachment_raw ORDER BY guid")
+    };
+    assert_eq!(unsend(1), ["ATT-PHOTO", "PHN-PHOTO"]);
+    assert_eq!(unsend(0), [""; 0]);
+}
+
+#[test]
+fn chats_on_two_devices_join_when_they_share_a_message() {
+    let mut world = World::new();
+    world.message("1", 3, 10, "on both");
+    world.read(1000);
+    // Someone has left the group on this one, and it has another name.
+    world.other_device();
+    world.apple(
+        "UPDATE chat SET display_name = 'Lunch' WHERE ROWID = 3;
+         DELETE FROM chat_handle_join WHERE chat_id = 3 AND handle_id = 3;",
+    );
+    let groups = "SELECT COUNT(DISTINCT conversation_id) FROM chat WHERE guid LIKE '%;+;%'";
+    world.message("2", 3, 20, "only here");
+    world.try_read("name:b", 2000).unwrap();
+    assert_eq!(world.get::<i64>(groups), 1);
+    assert_eq!(
+        world.get::<i64>(
+            "SELECT message_count FROM conversation
+             WHERE conversation_id = (SELECT conversation_id FROM chat WHERE guid LIKE 'any-%;+;%')"
+        ),
+        2
+    );
+    // It is worked out from what we have, so it lasts.
+    world.apple("DELETE FROM chat_message_join; DELETE FROM message;");
+    world.try_read("name:b", 3000).unwrap();
+    assert_eq!(world.get::<i64>(groups), 1);
+}
+
+#[test]
+fn a_message_in_several_chats_does_not_join_them() {
+    let mut world = World::new();
+    world.message("1", 1, 10, "forwarded, in a way");
+    world.apple("INSERT INTO chat_message_join VALUES (3, 1);");
+    world.read(1000);
+    let threads = "SELECT COUNT(DISTINCT conversation_id) FROM chat";
+    let before: i64 = world.get(threads);
+    world.other_device();
+    world.try_read("name:b", 2000).unwrap();
+    assert_eq!(world.get::<i64>(threads), before);
+}
+
 /// Not a check, a measurement:
 /// `cargo test --release -- --ignored --nocapture large_import`
 #[test]
@@ -1210,6 +1342,11 @@ fn large_import() {
             start.elapsed()
         );
     }
+    world.apple("UPDATE chat SET guid = 'any-' || guid;");
+    let start = std::time::Instant::now();
+    world.try_read("name:b", 2500).unwrap();
+    println!("a second device: {:.1?}", start.elapsed());
+    world.apple("UPDATE chat SET guid = substr(guid, 5);");
     let start = std::time::Instant::now();
     assert_eq!(
         world.verify(3000).verdict(),

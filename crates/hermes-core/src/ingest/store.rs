@@ -15,7 +15,7 @@ use imessage_database::{
 use serde_json::json;
 
 use super::{
-    IngestError, Progress, Report, Stage,
+    IngestError, Progress, Report, Stage, matches,
     merge::{self, NewHandle},
     parse::{self, Body, Content, Parsed, Reaction},
     shape::{self, RawRow},
@@ -107,6 +107,7 @@ impl Run<'_> {
         for guid in &self.unsent_attachments {
             self.forget_attachment(guid)?;
         }
+        matches::save(self.tx)?;
         on_progress(Progress::new(Stage::Conversations, 0, 1));
         self.mark_gone()?;
         merge::save_conversations(self.tx)?;
@@ -467,6 +468,9 @@ impl Run<'_> {
              WHERE attachment_id = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
             "DELETE FROM message_attachment
              WHERE attachment_id = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
+            // They are matched again at the end of the run.
+            "UPDATE attachment SET same_as = NULL
+             WHERE same_as = (SELECT attachment_id FROM attachment WHERE guid = ?1)",
             "DELETE FROM attachment WHERE guid = ?1",
             "DELETE FROM attachment_source WHERE attachment_guid = ?1",
             "DELETE FROM attachment_raw WHERE guid = ?1",
@@ -561,6 +565,9 @@ impl Run<'_> {
                 .any(|guid| self.healed.contains(guid));
 
         let mut written = None;
+        // Which bubble each attachment is in. We need that from every device, as
+        // the copy we keep names only the attachments of its own.
+        let mut part_of = HashMap::new();
         if unchanged && !healed {
             let stored = stored.as_ref();
             if let Some(problem) = stored.and_then(|s| s.problem.as_ref()) {
@@ -585,6 +592,17 @@ impl Run<'_> {
                     "message_summary_info: edit history not understood",
                 ),
                 Ok(_) => {}
+            }
+            if let Ok(Parsed {
+                content: Content::Message(body),
+                ..
+            }) = &parsed
+            {
+                for (index, part) in body.parts.iter().enumerate() {
+                    for attachment in &part.attachment_guids {
+                        part_of.insert(attachment.clone(), index);
+                    }
+                }
             }
             let rank = Rank::new(&parsed, self.as_of_ms);
             match &stored {
@@ -619,17 +637,9 @@ impl Run<'_> {
                 .prepare_cached("INSERT OR IGNORE INTO message_chat_raw VALUES (?1, ?2)")?
                 .execute([&guid, chat])?;
         }
-        let mut part_of = HashMap::new();
         let was_written = written.is_some();
         if let Some((Ok(parsed), handle)) = &written {
             self.write_model(&guid, parsed, *handle)?;
-            if let Content::Message(body) = &parsed.content {
-                for (index, part) in body.parts.iter().enumerate() {
-                    for attachment in &part.attachment_guids {
-                        part_of.insert(attachment.clone(), index);
-                    }
-                }
-            }
         }
         new_links += self.link_attachments(&guid, attachments, &part_of, was_written)?;
         if was_written || new_links > 0 {
@@ -867,11 +877,26 @@ impl Run<'_> {
         let mut changed = 0;
         let mut forget = Vec::new();
         if all_unsent || !unsent.is_empty() {
+            // This copy only names its own device's attachments. For another's, go
+            // by the bubble it was in.
+            let mut others = HashSet::new();
+            for (attachment, part) in &had {
+                let ours: bool = self
+                    .tx
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM attachment_source
+                                        WHERE attachment_guid = ?1 AND source_id = ?2)",
+                    )?
+                    .query_row(params![attachment, self.source_id], |r| r.get(0))?;
+                if !ours && part.is_some_and(|part| !unsent.contains(&part)) {
+                    others.insert(attachment.clone());
+                }
+            }
             // Keep only what a remaining bubble shows.
             let shown = |attachment: &str| {
                 !all_unsent
                     && if was_written {
-                        part_of.contains_key(attachment)
+                        part_of.contains_key(attachment) || others.contains(attachment)
                     } else {
                         had.contains_key(attachment)
                     }
@@ -984,28 +1009,60 @@ impl Run<'_> {
                  WHERE guid = ?1 AND kind = 'sticker'",
             )?
             .execute([guid])?;
-        self.tx
+        self.index_text(guid)
+    }
+
+    /// Make a message searchable. Replacing an entry is slow, because the old text
+    /// is overwritten, so leave one that is right alone.
+    fn index_text(&self, guid: &str) -> rusqlite::Result<()> {
+        type Entry = [Option<String>; 3];
+        let entry = |row: &Row<'_>| -> rusqlite::Result<Entry> {
+            Ok([row.get(1)?, row.get(2)?, row.get(3)?])
+        };
+        let Some((id, kind, new)) = self
+            .tx
             .prepare_cached(
-                "DELETE FROM message_fts
-                 WHERE rowid = (SELECT message_id FROM message WHERE guid = ?1)",
+                "SELECT m.message_id, m.text, m.subject, (
+                     SELECT group_concat(name, ' ') FROM (
+                         SELECT a.transfer_name AS name FROM message_attachment ma
+                         JOIN attachment a USING (attachment_id)
+                         WHERE ma.message_id = m.message_id
+                         UNION ALL
+                         SELECT title FROM message_link l WHERE l.message_id = m.message_id
+                     )), m.kind
+                 FROM message m WHERE m.guid = ?1",
             )?
-            .execute([guid])?;
-        self.tx
+            .query_row([guid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(4)?, entry(r)?))
+            })
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let new = Some(new).filter(|new| kind != "other" && new.iter().any(Option::is_some));
+        let old = self
+            .tx
             .prepare_cached(
-                "INSERT INTO message_fts (rowid, body, subject, extras)
-                 SELECT message_id, text, subject, extras FROM (
-                     SELECT m.message_id, m.text, m.subject, (
-                         SELECT group_concat(name, ' ') FROM (
-                             SELECT a.transfer_name AS name FROM message_attachment ma
-                             JOIN attachment a USING (attachment_id)
-                             WHERE ma.message_id = m.message_id
-                             UNION ALL
-                             SELECT title FROM message_link l WHERE l.message_id = m.message_id
-                         )) AS extras
-                     FROM message m WHERE m.guid = ?1 AND m.kind != 'other')
-                 WHERE coalesce(text, subject, extras) IS NOT NULL",
+                "SELECT rowid, body, subject, extras FROM message_fts WHERE rowid = ?1",
             )?
-            .execute([guid])?;
+            .query_row([id], entry)
+            .optional()?;
+        if old == new {
+            return Ok(());
+        }
+        if old.is_some() {
+            self.tx
+                .prepare_cached("DELETE FROM message_fts WHERE rowid = ?1")?
+                .execute([id])?;
+        }
+        if let Some([body, subject, extras]) = new {
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO message_fts (rowid, body, subject, extras)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![id, body, subject, extras])?;
+        }
         Ok(())
     }
 
