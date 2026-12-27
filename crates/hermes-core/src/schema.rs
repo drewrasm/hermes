@@ -26,6 +26,9 @@ pub enum SchemaError {
         found: i64,
         supported: i64,
     },
+    /// Made by an older Hermes, or never finished. Only when we may not
+    /// upgrade it.
+    OutOfDate,
     /// A SQLite database that isn't a Hermes archive, such as `chat.db`.
     NotHermes,
 }
@@ -43,6 +46,10 @@ impl std::fmt::Display for SchemaError {
             Self::NewerThanSupported { found, supported } => write!(
                 f,
                 "archive is schema version {found}, this Hermes only knows up to {supported}"
+            ),
+            Self::OutOfDate => write!(
+                f,
+                "this archive needs an update first, which `hermes ingest` does"
             ),
             Self::NotHermes => write!(f, "this database is not a Hermes archive"),
         }
@@ -93,6 +100,14 @@ fn check(conn: &Connection) -> Result<i64, SchemaError> {
     }
 
     Ok(found)
+}
+
+/// Check that a database can be read as it is, without upgrading it.
+pub(crate) fn require_current(conn: &Connection) -> Result<(), SchemaError> {
+    if check(conn)? < SCHEMA_VERSION {
+        return Err(SchemaError::OutOfDate);
+    }
+    Ok(())
 }
 
 /// Bring the database up to [`SCHEMA_VERSION`].

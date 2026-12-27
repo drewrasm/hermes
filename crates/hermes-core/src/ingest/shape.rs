@@ -13,13 +13,13 @@ use super::IngestError;
 
 /// What a column we rely on holds, apart from NULL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Int,
     Text,
 }
 
 /// One of Apple's tables. All names are lowercase; SQLite ignores case.
-pub(super) struct Table {
+pub(crate) struct Table {
     pub name: &'static str,
     /// Without these there is nothing sensible to save: stop.
     pub required: &'static [(&'static str, Kind)],
@@ -31,7 +31,7 @@ pub(super) struct Table {
     pub known: &'static [&'static str],
 }
 
-pub(super) const MESSAGE: Table = Table {
+pub(crate) const MESSAGE: Table = Table {
     name: "message",
     required: &[
         ("rowid", Kind::Int),
@@ -138,7 +138,7 @@ pub(super) const MESSAGE: Table = Table {
     ],
 };
 
-pub(super) const CHAT: Table = Table {
+pub(crate) const CHAT: Table = Table {
     name: "chat",
     required: &[
         ("rowid", Kind::Int),
@@ -177,7 +177,7 @@ pub(super) const CHAT: Table = Table {
     ],
 };
 
-pub(super) const ATTACHMENT: Table = Table {
+pub(crate) const ATTACHMENT: Table = Table {
     name: "attachment",
     required: &[("rowid", Kind::Int)],
     optional: &[
@@ -212,7 +212,7 @@ pub(super) const ATTACHMENT: Table = Table {
 };
 
 /// Handles have no raw table: we keep the address, service and person.
-pub(super) const HANDLE: Table = Table {
+pub(crate) const HANDLE: Table = Table {
     name: "handle",
     required: &[
         ("rowid", Kind::Int),
@@ -242,7 +242,7 @@ pub struct ShapeReport {
 
 /// Compare the source's tables with what we expect. Returns the differences and
 /// every column seen, as JSON for `ingest_run.source_columns`.
-pub(super) fn check(src: &Connection) -> Result<(ShapeReport, String), IngestError> {
+pub(crate) fn check(src: &Connection) -> Result<(ShapeReport, String), IngestError> {
     let mut report = ShapeReport::default();
     let mut missing = Vec::new();
     let mut seen = Map::new();
@@ -290,7 +290,7 @@ pub(super) fn check(src: &Connection) -> Result<(ShapeReport, String), IngestErr
 }
 
 /// Lowercase column names, empty if there is no such table.
-pub(super) fn columns(src: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
+pub(crate) fn columns(src: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
     src.prepare("SELECT lower(name) FROM pragma_table_info(?1)")?
         .query_map([table], |r| r.get(0))?
         .collect()
@@ -377,7 +377,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// One of Apple's rows, ready for a `*_raw` table.
-pub(super) struct RawRow {
+pub(crate) struct RawRow {
     pub json: String,
     /// In the order of [`Table::blobs`].
     pub blobs: Vec<Option<Vec<u8>>>,

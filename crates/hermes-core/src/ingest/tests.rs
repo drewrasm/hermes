@@ -9,7 +9,7 @@ use super::*;
 // Message bodies in Apple's `typedstream` format, made with `NSArchiver` from
 // invented text.
 /// A photo in one bubble, then "menu: https://example.com/menu" in another.
-const PHOTO_AND_LINK: &str = "\
+pub(crate) const PHOTO_AND_LINK: &str = "\
     040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
     6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
     757461626c65537472696e67018484084e53537472696e67019584012b21efbfbc6d656e753a2068747470733a2f\
@@ -22,7 +22,7 @@ const PHOTO_AND_LINK: &str = "\
     6300928498981868747470733a2f2f6578616d706c652e636f6d2f6d656e758686928498981d5f5f6b494d4d6573\
     73616765506172744174747269627574654e616d658692a48686";
 /// What is left of [`PHOTO_AND_LINK`] when the photo is unsent.
-const TEXT_ONLY: &str = "\
+pub(crate) const TEXT_ONLY: &str = "\
     040b73747265616d747970656481e803840140848484194e534d757461626c654174747269627574656453747269\
     6e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d\
     757461626c65537472696e67018484084e53537472696e67019584012b066d656e753a2086840269490106928484\
@@ -45,11 +45,11 @@ const SECOND: &str = "\
     848401719f00868686";
 
 /// Apple's guids are 36 characters, and the crate counts on it.
-fn guid(name: &str) -> String {
+pub(crate) fn guid(name: &str) -> String {
     format!("00000000-0000-0000-0000-{name:0>12}")
 }
 
-fn bytes(hex: &str) -> Vec<u8> {
+pub(crate) fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
@@ -58,7 +58,7 @@ fn bytes(hex: &str) -> Vec<u8> {
 
 /// What Apple keeps about edits: `parts` bubbles, the texts one of them has had,
 /// and the bubbles that were unsent.
-fn edit_summary(parts: usize, edited: &[(i64, &str)], unsent: &[i64]) -> Vec<u8> {
+pub(crate) fn edit_summary(parts: usize, edited: &[(i64, &str)], unsent: &[i64]) -> Vec<u8> {
     let mut otr = Dictionary::new();
     for part in 0..parts {
         otr.insert(part.to_string(), Value::Dictionary(Dictionary::new()));
@@ -86,27 +86,27 @@ fn edit_summary(parts: usize, edited: &[(i64, &str)], unsent: &[i64]) -> Vec<u8>
 }
 
 /// Nanoseconds since 2001, like Apple's dates. `n` is in seconds.
-fn date(n: i64) -> i64 {
+pub(crate) fn date(n: i64) -> i64 {
     (700_000_000 + n) * 1_000_000_000
 }
 
 /// The same moment as we store it.
-fn ms(n: i64) -> i64 {
+pub(crate) fn ms(n: i64) -> i64 {
     (978_307_200 + 700_000_000 + n) * 1000
 }
 
 /// A fake `chat.db` and an archive to read it into.
-struct World {
-    dir: tempfile::TempDir,
-    apple: Connection,
-    archive: Archive,
+pub(crate) struct World {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) apple: Connection,
+    pub(crate) archive: Archive,
     /// Where the fake attachment files are. Never this Mac's own.
     root: Root,
 }
 
 impl World {
     /// Two threads with one person, over iMessage and SMS, and a group.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let apple = Connection::open(dir.path().join("apple.db")).unwrap();
         apple
@@ -163,12 +163,12 @@ impl World {
         }
     }
 
-    fn apple(&self, sql: &str) {
+    pub(crate) fn apple(&self, sql: &str) {
         self.apple.execute_batch(sql).unwrap();
     }
 
     /// Add a message with plain text to a chat, from handle 1.
-    fn message(&self, name: &str, chat: i64, at: i64, text: &str) {
+    pub(crate) fn message(&self, name: &str, chat: i64, at: i64, text: &str) {
         self.apple
             .execute(
                 "INSERT INTO message (guid, text, service, handle_id, date)
@@ -185,7 +185,7 @@ impl World {
     }
 
     /// Put a file in the fake Attachments folder.
-    fn file(&self, name: &str, content: &str) -> PathBuf {
+    pub(crate) fn file(&self, name: &str, content: &str) -> PathBuf {
         let path = self.dir.path().join("Messages/Attachments").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
@@ -193,7 +193,7 @@ impl World {
     }
 
     /// Add an attachment that belongs to no message.
-    fn attachment(&self, guid: &str, path: &str) {
+    pub(crate) fn attachment(&self, guid: &str, path: &str) {
         self.apple
             .execute(
                 "INSERT INTO attachment (guid, filename, total_bytes)
@@ -204,7 +204,7 @@ impl World {
     }
 
     /// Paths of the files in the archive, in its `blobs` folder.
-    fn blobs(&self) -> Vec<PathBuf> {
+    pub(crate) fn blobs(&self) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for folder in fs::read_dir(self.archive.folder().join("blobs")).unwrap() {
             for file in fs::read_dir(folder.unwrap().path()).unwrap() {
@@ -215,14 +215,14 @@ impl World {
         found
     }
 
-    fn status(&self, guid: &str) -> String {
+    pub(crate) fn status(&self, guid: &str) -> String {
         self.get(&format!(
             "SELECT concat_ws(': ', copy_status, missing_detail) FROM attachment
              WHERE guid = '{guid}'"
         ))
     }
 
-    fn body(&self, name: &str, body: &str) {
+    pub(crate) fn body(&self, name: &str, body: &str) {
         self.apple
             .execute(
                 "UPDATE message SET attributedBody = ?2 WHERE guid = ?1",
@@ -232,7 +232,7 @@ impl World {
     }
 
     /// A message with a photo and a link, in two bubbles.
-    fn photo_message(&self) {
+    pub(crate) fn photo_message(&self) {
         self.message("photo", 1, 50, "");
         self.body("photo", PHOTO_AND_LINK);
         self.apple(
@@ -243,7 +243,7 @@ impl World {
         );
     }
 
-    fn try_read(&mut self, mac: &str, as_of: i64) -> Result<Report, IngestError> {
+    pub(crate) fn try_read(&mut self, mac: &str, as_of: i64) -> Result<Report, IngestError> {
         let path = self.dir.path().join("apple.db");
         save(
             &mut self.archive,
@@ -255,21 +255,21 @@ impl World {
         )
     }
 
-    fn read(&mut self, as_of: i64) -> Report {
+    pub(crate) fn read(&mut self, as_of: i64) -> Report {
         let report = self.try_read("name:a", as_of).unwrap();
         let broken: i64 = self.get("SELECT COUNT(*) FROM pragma_foreign_key_check");
         assert_eq!(broken, 0);
         report
     }
 
-    fn get<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+    pub(crate) fn get<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
         self.archive
             .db
             .query_row(sql, [], |r| r.get(0))
             .unwrap_or_else(|err| panic!("{sql}: {err}"))
     }
 
-    fn all(&self, sql: &str) -> Vec<String> {
+    pub(crate) fn all(&self, sql: &str) -> Vec<String> {
         self.archive
             .db
             .prepare(sql)
@@ -280,14 +280,14 @@ impl World {
             .unwrap()
     }
 
-    fn text(&self, name: &str) -> Option<String> {
+    pub(crate) fn text(&self, name: &str) -> Option<String> {
         self.get(&format!(
             "SELECT text FROM message WHERE guid = '{}'",
             guid(name)
         ))
     }
 
-    fn state(&self, name: &str) -> String {
+    pub(crate) fn state(&self, name: &str) -> String {
         self.get(&format!(
             "SELECT group_concat(source_state, ' ') FROM
                  (SELECT * FROM message_source WHERE message_guid = '{}' ORDER BY source_id)",
@@ -295,7 +295,7 @@ impl World {
         ))
     }
 
-    fn archive_contains(&self, text: &str) -> bool {
+    pub(crate) fn archive_contains(&self, text: &str) -> bool {
         fs::read(self.archive.folder().join(crate::archive::DATABASE_NAME))
             .unwrap()
             .windows(text.len())
@@ -919,7 +919,7 @@ fn a_live_run_cleans_up_its_snapshot_only_when_it_worked() {
 #[test]
 fn each_archive_and_source_has_its_own_snapshots() {
     let folders = [("/a", "name:x"), ("/b", "name:x"), ("/a", "name:y")]
-        .map(|(archive, key)| snapshot_folder(Path::new(archive), key).unwrap());
+        .map(|(archive, key)| snapshot_folder("ingest", Path::new(archive), key).unwrap());
     assert!(folders[0] != folders[1] && folders[0] != folders[2] && folders[1] != folders[2]);
 }
 
@@ -1207,4 +1207,7 @@ fn large_import() {
             start.elapsed()
         );
     }
+    let start = std::time::Instant::now();
+    assert!(world.verify(3000).is_complete());
+    println!("verify: {:.1?}", start.elapsed());
 }

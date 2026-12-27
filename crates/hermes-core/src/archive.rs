@@ -45,6 +45,8 @@ pub enum ArchiveError {
     InsideMessagesFolder(PathBuf),
     /// The folder has things in it, but no Hermes database.
     NotAnArchive(PathBuf),
+    /// We were asked to look at an archive, and there is none here.
+    Missing(PathBuf),
     /// Another Hermes is writing to it.
     Busy(PathBuf),
     /// We only create the last folder of the path. A missing parent is more
@@ -79,6 +81,9 @@ impl fmt::Display for ArchiveError {
                 "{} isn't empty and isn't a Hermes archive; choose an empty or new folder",
                 path.display()
             ),
+            Self::Missing(path) => {
+                write!(f, "there is no Hermes archive in {}", path.display())
+            }
             Self::Busy(path) => {
                 write!(f, "another Hermes is already using {}", path.display())
             }
@@ -116,14 +121,7 @@ impl Archive {
         // From here on, a symlink on the way can't be pointed somewhere else.
         let folder = folder.canonicalize().map_err(io)?;
         refuse_messages(&folder)?;
-
-        let lock = fs::File::open(&folder).map_err(io)?;
-        let locked = match lock.try_lock() {
-            Ok(()) => true,
-            Err(fs::TryLockError::WouldBlock) => return Err(ArchiveError::Busy(folder)),
-            // Some network drives can't.
-            Err(fs::TryLockError::Error(_)) => false,
-        };
+        let (lock, locked) = lock_folder(&folder)?;
 
         let path = folder.join(DATABASE_NAME);
         if !path.try_exists().map_err(io)? {
@@ -140,28 +138,45 @@ impl Archive {
                 .open(&path)
                 .map_err(io)?;
         }
-        let mut db = Connection::open_with_flags(
-            &path,
-            // Following a link could write outside the folder we checked.
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        schema::configure(&db)?;
-        if !locked {
-            lock_database(&db).map_err(|err| match err.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::DatabaseBusy) => ArchiveError::Busy(folder.clone()),
-                _ => err.into(),
-            })?;
-        }
+        let mut db = open_database(&folder, locked)?;
         schema::migrate(&mut db)?;
-        db.set_prepared_statement_cache_capacity(128);
 
         // Only once we know it's ours. Drives formatted for Windows have no
         // permissions to set, so look at the result instead of trusting it.
         let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o700));
-        let mode = fs::metadata(&folder).map_err(io)?.permissions().mode();
+        Self::opened(db, folder, lock)
+    }
 
+    /// Open an archive only to look at it. Never creates, upgrades or changes
+    /// one, but keeps others from writing to it while it is open.
+    pub fn open_to_read(folder: &Path) -> Result<Self, ArchiveError> {
+        let missing = || ArchiveError::Missing(folder.to_path_buf());
+        let io = |err: io::Error| match err.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => missing(),
+            _ => ArchiveError::Io(folder.to_path_buf(), err),
+        };
+        let found = folder.canonicalize().map_err(io)?;
+        if in_messages_folder(&found).map_err(io)? {
+            return Err(ArchiveError::InsideMessagesFolder(found));
+        }
+        if !found.join(DATABASE_NAME).try_exists().map_err(io)? {
+            return Err(missing());
+        }
+        let (lock, locked) = lock_folder(&found)?;
+        // Not opened read-only: SQLite may first have to undo what a killed run
+        // left half done.
+        let db = open_database(&found, locked)?;
+        schema::require_current(&db)?;
+        db.pragma_update(None, "query_only", true)?;
+        Self::opened(db, found, lock)
+    }
+
+    fn opened(db: Connection, folder: PathBuf, lock: fs::File) -> Result<Self, ArchiveError> {
+        db.set_prepared_statement_cache_capacity(128);
+        let mode = fs::metadata(&folder)
+            .map_err(|err| ArchiveError::Io(folder.clone(), err))?
+            .permissions()
+            .mode();
         Ok(Self {
             db,
             folder,
@@ -178,6 +193,38 @@ impl Archive {
     pub fn is_private(&self) -> bool {
         self.private
     }
+}
+
+/// Lock the folder, or return false if this drive can't do that, as some network
+/// drives can't.
+fn lock_folder(folder: &Path) -> Result<(fs::File, bool), ArchiveError> {
+    let lock = fs::File::open(folder).map_err(|err| ArchiveError::Io(folder.to_path_buf(), err))?;
+    let locked = match lock.try_lock() {
+        Ok(()) => true,
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(ArchiveError::Busy(folder.to_path_buf()));
+        }
+        Err(fs::TryLockError::Error(_)) => false,
+    };
+    Ok((lock, locked))
+}
+
+fn open_database(folder: &Path, folder_locked: bool) -> Result<Connection, ArchiveError> {
+    let db = Connection::open_with_flags(
+        folder.join(DATABASE_NAME),
+        // Following a link could write outside the folder we checked.
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    schema::configure(&db)?;
+    if !folder_locked {
+        lock_database(&db).map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy) => ArchiveError::Busy(folder.to_path_buf()),
+            _ => err.into(),
+        })?;
+    }
+    Ok(db)
 }
 
 /// Keep everyone else out of the database until it is closed, which also guards
@@ -297,5 +344,31 @@ mod tests {
             Err(ArchiveError::InsideMessagesFolder(_) | ArchiveError::Io(..))
         ));
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn looking_never_creates_or_changes_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("archive");
+        let missing =
+            |folder: &Path| matches!(Archive::open_to_read(folder), Err(ArchiveError::Missing(_)));
+        assert!(missing(&folder));
+        assert!(!folder.exists());
+        fs::create_dir(&folder).unwrap();
+        assert!(missing(&folder));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+
+        // Left by a run that was killed before it got anywhere.
+        fs::write(folder.join(DATABASE_NAME), "").unwrap();
+        assert!(matches!(
+            Archive::open_to_read(&folder),
+            Err(ArchiveError::Schema(SchemaError::OutOfDate))
+        ));
+        assert_eq!(fs::metadata(folder.join(DATABASE_NAME)).unwrap().len(), 0);
+
+        drop(Archive::open(&folder).unwrap());
+        let archive = Archive::open_to_read(&folder).unwrap();
+        assert!(matches!(Archive::open(&folder), Err(ArchiveError::Busy(_))));
+        assert!(archive.db.execute("DELETE FROM source", []).is_err());
     }
 }

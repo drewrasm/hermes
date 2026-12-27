@@ -57,10 +57,10 @@ pub(super) struct Run<'a> {
 }
 
 /// What we have of a message already.
-struct Stored {
+pub(crate) struct Stored {
     json: String,
     blobs: [Option<Vec<u8>>; 3],
-    rank: Rank,
+    pub rank: Rank,
     parse_version: i64,
     problem: Option<String>,
 }
@@ -68,13 +68,29 @@ struct Stored {
 /// Which copy of a message to keep: the highest. A copy we can read beats one we
 /// can't; then unsent wins, then the latest edit, then the newest source.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Rank {
+pub(crate) struct Rank {
     parsed: bool,
     /// All of it. Apple may not say how many bubbles there were.
-    unsent: bool,
-    unsent_parts: i64,
+    pub unsent: bool,
+    pub unsent_parts: i64,
     edited_at_ms: i64,
     as_of_ms: i64,
+}
+
+impl Rank {
+    pub fn new(parsed: &Result<Parsed, String>, as_of_ms: i64) -> Self {
+        Self {
+            parsed: parsed.is_ok(),
+            unsent: parsed.as_ref().is_ok_and(Parsed::is_unsent),
+            unsent_parts: parsed.as_ref().map_or(0, Parsed::unsent_parts),
+            edited_at_ms: parsed
+                .as_ref()
+                .ok()
+                .and_then(|p| p.edited_at_ms)
+                .unwrap_or(0),
+            as_of_ms,
+        }
+    }
 }
 
 impl Run<'_> {
@@ -131,7 +147,7 @@ impl Run<'_> {
 
     fn save_chats(&mut self) -> Result<(), IngestError> {
         let mut members: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (chat, handle) in self.joined("chat_handle_join", "chat_id", "handle_id")? {
+        for (chat, handle) in joined(self.src, "chat_handle_join", "chat_id", "handle_id")? {
             members.entry(chat).or_default().push(handle);
         }
         // All of them first, so chats can name each other.
@@ -145,19 +161,7 @@ impl Run<'_> {
                 _ => self.report.problem("chat", "guid: missing"),
             }
         }
-        let mut linked: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (chat, canonical) in ChatToHandle::get_chat_lookup_map(self.src)? {
-            if chat != canonical {
-                linked
-                    .entry(chat.into())
-                    .or_default()
-                    .push(canonical.into());
-                linked
-                    .entry(canonical.into())
-                    .or_default()
-                    .push(chat.into());
-            }
-        }
+        let linked = linked_chats(self.src)?;
 
         let mut statement = self.src.prepare("SELECT * FROM chat ORDER BY ROWID")?;
         let mut rows = statement.query([])?;
@@ -337,17 +341,7 @@ impl Run<'_> {
 
     /// Save every attachment's row. Its file is copied later.
     fn save_attachments(&mut self) -> Result<(), IngestError> {
-        // Very old databases have no attachment guid; use its place in the message.
-        let mut place: HashMap<i64, (i64, usize)> = HashMap::new();
-        let mut seen: HashMap<i64, usize> = HashMap::new();
-        for (message, attachment) in
-            self.joined("message_attachment_join", "message_id", "attachment_id")?
-        {
-            let position = seen.entry(message).or_default();
-            place.entry(attachment).or_insert((message, *position));
-            *position += 1;
-        }
-
+        self.attachments = attachment_guids(self.src)?;
         let mut statement = self
             .src
             .prepare("SELECT * FROM attachment ORDER BY ROWID")?;
@@ -360,36 +354,17 @@ impl Run<'_> {
                 Some(problem) => Err(problem.clone()),
                 None => Attachment::from_row(row).map_err(|err| err.to_string()),
             };
-            let own_guid = row.get::<_, Option<String>>("guid").ok().flatten();
-            let guid = match (own_guid, place.get(&rowid)) {
-                (Some(guid), _) if !guid.is_empty() => guid,
-                (_, Some((message, position))) => {
-                    let message: Option<String> = self
-                        .src
-                        .prepare_cached("SELECT guid FROM message WHERE ROWID = ?1")?
-                        .query_row([message], |r| r.get(0))
-                        .optional()?;
-                    match message {
-                        Some(message) => format!("hermes:{message}:{position}"),
-                        None => {
-                            self.report.problem("attachment", "guid: missing");
-                            continue;
-                        }
-                    }
-                }
-                _ => {
-                    self.report.problem("attachment", "guid: missing");
-                    continue;
-                }
+            let Some(guid) = self.attachments.get(&rowid).cloned() else {
+                self.report.problem("attachment", "guid: missing");
+                continue;
             };
             if let Err(problem) = &parsed {
                 self.report.problem("attachment", problem);
             }
             self.save_attachment(&guid, &raw, &parsed)?;
             if let Ok(attachment) = parsed {
-                self.wanted.push((guid.clone(), attachment));
+                self.wanted.push((guid, attachment));
             }
-            self.attachments.insert(rowid, guid);
         }
         Ok(())
     }
@@ -505,22 +480,25 @@ impl Run<'_> {
 
     fn save_messages(&mut self, on_progress: &mut impl FnMut(Progress)) -> Result<(), IngestError> {
         let mut chats: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (message, chat) in self.joined("chat_message_join", "message_id", "chat_id")? {
+        for (message, chat) in joined(self.src, "chat_message_join", "message_id", "chat_id")? {
             chats.entry(message).or_default().push(chat);
         }
         let mut recoverable = HashSet::new();
         if self.has_recoverable {
             let table = "chat_recoverable_message_join";
-            for (message, chat) in self.joined(table, "message_id", "chat_id")? {
+            for (message, chat) in joined(self.src, table, "message_id", "chat_id")? {
                 // Its only link to the chat it was deleted from.
                 chats.entry(message).or_default().push(chat);
                 recoverable.insert(message);
             }
         }
         let mut attachments: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (message, attachment) in
-            self.joined("message_attachment_join", "message_id", "attachment_id")?
-        {
+        for (message, attachment) in joined(
+            self.src,
+            "message_attachment_join",
+            "message_id",
+            "attachment_id",
+        )? {
             attachments.entry(message).or_default().push(attachment);
         }
 
@@ -569,7 +547,7 @@ impl Run<'_> {
             self.report.problem("message", "guid: missing");
             return Ok(());
         };
-        let stored = self.stored_message(&guid)?;
+        let stored = stored_message(self.tx, &guid)?;
         let unchanged = stored.as_ref().is_some_and(|stored| {
             stored.json == raw.json
                 && stored.blobs[..] == raw.blobs[..]
@@ -597,9 +575,7 @@ impl Run<'_> {
         } else {
             let parsed = match &raw.problem {
                 Some(problem) => Err(problem.clone()),
-                None => self
-                    .parse_row(rowid)?
-                    .and_then(|message| parse::parse(self.src, &message)),
+                None => parse_row(self.src, rowid)?,
             };
             match &parsed {
                 Err(problem) => self.report.problem("message", problem),
@@ -610,17 +586,7 @@ impl Run<'_> {
                 ),
                 Ok(_) => {}
             }
-            let rank = Rank {
-                parsed: parsed.is_ok(),
-                unsent: parsed.as_ref().is_ok_and(Parsed::is_unsent),
-                unsent_parts: parsed.as_ref().map_or(0, Parsed::unsent_parts),
-                edited_at_ms: parsed
-                    .as_ref()
-                    .ok()
-                    .and_then(|p| p.edited_at_ms)
-                    .unwrap_or(0),
-                as_of_ms: self.as_of_ms,
-            };
+            let rank = Rank::new(&parsed, self.as_of_ms);
             match &stored {
                 Some(stored) if stored.rank > rank => {}
                 _ => {
@@ -670,51 +636,6 @@ impl Run<'_> {
             self.link_model(&guid)?;
         }
         Ok(())
-    }
-
-    /// Have the crate read one message. `Message::from_guid` would also look up
-    /// its chats, attachments and replies, which we have already or don't need,
-    /// and which is slow without the right indexes.
-    fn parse_row(&self, rowid: i64) -> rusqlite::Result<Result<Message, String>> {
-        let mut statement = self.src.prepare_cached(
-            "SELECT m.*, NULL AS chat_id, NULL AS deleted_from,
-                    0 AS num_attachments, 0 AS num_replies
-             FROM message m WHERE m.ROWID = ?1",
-        )?;
-        Ok(Message::row(&mut statement, [rowid]).map_err(|err| err.to_string()))
-    }
-
-    fn stored_message(&self, guid: &str) -> rusqlite::Result<Option<Stored>> {
-        self.tx
-            .prepare_cached(
-                "SELECT w.row_json, w.attributed_body, w.message_summary_info, w.payload_data,
-                        w.parse_error,
-                        (SELECT COUNT(*) FROM message_part p
-                         WHERE p.message_id = m.message_id AND p.kind = 'unsent'),
-                        coalesce(m.edited_at_ms, 0), r.source_as_of_ms, w.parse_version,
-                        coalesce(m.is_unsent, 0)
-                 FROM message_raw w
-                 JOIN ingest_run r ON r.run_id = w.captured_run_id
-                 LEFT JOIN message m ON m.guid = w.guid
-                 WHERE w.guid = ?1",
-            )?
-            .query_row([guid], |r| {
-                let problem: Option<String> = r.get(4)?;
-                Ok(Stored {
-                    json: r.get(0)?,
-                    blobs: [r.get(1)?, r.get(2)?, r.get(3)?],
-                    rank: Rank {
-                        parsed: problem.is_none(),
-                        unsent: r.get(9)?,
-                        unsent_parts: r.get(5)?,
-                        edited_at_ms: r.get(6)?,
-                        as_of_ms: r.get(7)?,
-                    },
-                    parse_version: r.get(8)?,
-                    problem,
-                })
-            })
-            .optional()
     }
 
     fn write_raw(
@@ -1132,15 +1053,115 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
 
-    /// Two columns of one of Apple's join tables, in the order it has them.
-    fn joined(&self, table: &str, a: &str, b: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
-        self.src
-            .prepare(&format!(
-                "SELECT {a}, {b} FROM {table}
-                 WHERE {a} IS NOT NULL AND {b} IS NOT NULL ORDER BY {a}, {b}"
-            ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect()
+/// Have the crate read one message. `Message::from_guid` would also look up its
+/// chats, attachments and replies, which we have already or don't need, and
+/// which is slow without the right indexes.
+pub(crate) fn parse_row(src: &Connection, rowid: i64) -> rusqlite::Result<Result<Parsed, String>> {
+    let mut statement = src.prepare_cached(
+        "SELECT m.*, NULL AS chat_id, NULL AS deleted_from,
+                0 AS num_attachments, 0 AS num_replies
+         FROM message m WHERE m.ROWID = ?1",
+    )?;
+    Ok(Message::row(&mut statement, [rowid])
+        .map_err(|err| err.to_string())
+        .and_then(|message| parse::parse(src, &message)))
+}
+
+/// The copy of a message the archive has.
+pub(crate) fn stored_message(db: &Connection, guid: &str) -> rusqlite::Result<Option<Stored>> {
+    db.prepare_cached(
+        "SELECT w.row_json, w.attributed_body, w.message_summary_info, w.payload_data,
+                w.parse_error,
+                (SELECT COUNT(*) FROM message_part p
+                 WHERE p.message_id = m.message_id AND p.kind = 'unsent'),
+                coalesce(m.edited_at_ms, 0), r.source_as_of_ms, w.parse_version,
+                coalesce(m.is_unsent, 0)
+         FROM message_raw w
+         JOIN ingest_run r ON r.run_id = w.captured_run_id
+         LEFT JOIN message m ON m.guid = w.guid
+         WHERE w.guid = ?1",
+    )?
+    .query_row([guid], |r| {
+        let problem: Option<String> = r.get(4)?;
+        Ok(Stored {
+            json: r.get(0)?,
+            blobs: [r.get(1)?, r.get(2)?, r.get(3)?],
+            rank: Rank {
+                parsed: problem.is_none(),
+                unsent: r.get(9)?,
+                unsent_parts: r.get(5)?,
+                edited_at_ms: r.get(6)?,
+                as_of_ms: r.get(7)?,
+            },
+            parse_version: r.get(8)?,
+            problem,
+        })
+    })
+    .optional()
+}
+
+/// The guid we know each attachment by, by ROWID. Very old databases have none;
+/// then it's the attachment's place in its message. One with neither is left out.
+pub(crate) fn attachment_guids(src: &Connection) -> rusqlite::Result<HashMap<i64, String>> {
+    let mut place: HashMap<i64, (i64, usize)> = HashMap::new();
+    let mut seen: HashMap<i64, usize> = HashMap::new();
+    for (message, attachment) in joined(
+        src,
+        "message_attachment_join",
+        "message_id",
+        "attachment_id",
+    )? {
+        let position = seen.entry(message).or_default();
+        place.entry(attachment).or_insert((message, *position));
+        *position += 1;
     }
+    let mut guids = HashMap::new();
+    let mut statement = src.prepare("SELECT * FROM attachment")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get("ROWID")?;
+        let own = row.get::<_, Option<String>>("guid").ok().flatten();
+        if let Some(guid) = own.filter(|guid| !guid.is_empty()) {
+            guids.insert(rowid, guid);
+        } else if let Some((message, position)) = place.get(&rowid) {
+            let message: Option<String> = src
+                .prepare_cached("SELECT guid FROM message WHERE ROWID = ?1")?
+                .query_row([message], |r| r.get(0))
+                .optional()?;
+            if let Some(message) = message {
+                guids.insert(rowid, format!("hermes:{message}:{position}"));
+            }
+        }
+    }
+    Ok(guids)
+}
+
+/// Chats Apple says are the same, by ROWID, both ways round.
+pub(crate) fn linked_chats(src: &Connection) -> Result<HashMap<i64, Vec<i64>>, IngestError> {
+    let mut linked: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (chat, canonical) in ChatToHandle::get_chat_lookup_map(src)? {
+        if chat != canonical {
+            let (chat, canonical) = (chat.into(), canonical.into());
+            linked.entry(chat).or_default().push(canonical);
+            linked.entry(canonical).or_default().push(chat);
+        }
+    }
+    Ok(linked)
+}
+
+/// Two columns of one of Apple's join tables, in the order it has them.
+pub(crate) fn joined(
+    src: &Connection,
+    table: &str,
+    a: &str,
+    b: &str,
+) -> rusqlite::Result<Vec<(i64, i64)>> {
+    src.prepare(&format!(
+        "SELECT {a}, {b} FROM {table}
+         WHERE {a} IS NOT NULL AND {b} IS NOT NULL ORDER BY {a}, {b}"
+    ))?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
 }
