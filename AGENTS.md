@@ -34,6 +34,7 @@ cargo run -p hermes-cli -- ingest --archive <folder>   # copy messages and attac
 cargo run -p hermes-cli -- ingest --iphone --archive <folder>   # the same, from the newest iPhone backup (asks for its password)
 cargo run -p hermes-cli -- verify --archive <folder>   # check that everything is in the archive (--repair fixes damaged files)
 cargo run -p hermes-cli -- query conversations --archive <folder>   # list conversations (prints real messages)
+cargo run -p hermes-cli -- query messages --archive <folder> --conversation <id>   # show its messages (prints real messages)
 ```
 
 Reading `chat.db` or an iPhone backup needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.
