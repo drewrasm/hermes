@@ -274,6 +274,13 @@ impl People {
         person.cloned().map_or(Sender::Unknown, Sender::Person)
     }
 
+    pub(super) fn by_address(&self, address: &str) -> Option<&Person> {
+        self.by_id
+            .values()
+            .filter(|person| person.addresses.iter().any(|known| known == address))
+            .min_by_key(|person| person.id)
+    }
+
     /// The people behind some handles, each once.
     fn of(&self, handles: &[i64]) -> Vec<Person> {
         let mut seen = HashSet::new();

@@ -62,6 +62,7 @@ pub(crate) const MESSAGE: Table = Table {
         ("thread_originator_part", Kind::Text),
         ("date_edited", Kind::Int),
         ("associated_message_emoji", Kind::Text),
+        ("error", Kind::Int),
     ],
     blobs: &["attributedbody", "message_summary_info", "payload_data"],
     known: &[
@@ -81,7 +82,6 @@ pub(crate) const MESSAGE: Table = Table {
         "date_recovered",
         "date_retracted",
         "did_notify_recipient",
-        "error",
         "expire_state",
         "fallback_hash",
         "filter_action",
