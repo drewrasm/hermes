@@ -88,7 +88,7 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **It warns that connecting the iPhone can start a new backup**, which replaces this one. If that happens during an import, the import stops.
 - **`crabapple` decrypts**, by the author of `imessage-database` and pinned like it. Its `Backup::open` isn't used, because it decrypts Apple's index of the backup to a shared temporary folder, and opens one that isn't encrypted for writing.
 - **The decrypted database is always deleted**, also after a failure. **Why**: unlike a Mac's messages, the backup is still there for a retry. Attachments are decrypted straight into the archive.
-- **A decrypted file must be as long as the backup says.** **Why**: about 1 in 256 files decrypted with the wrong key looks valid otherwise.
+- **A file must be as long as the backup says, and inside the backup.** **Why**: about 1 in 256 files decrypted with the wrong key looks valid otherwise, and `--backup` could be given a folder made to lead elsewhere.
 - **An attachment's file is looked up by its path in Apple's index.** **Why**: `imessage-database` works out its name in the backup only for paths that start with `~`, and some have the iPhone's full path.
 - **Later**: `hermes verify` for iPhone backups.
 

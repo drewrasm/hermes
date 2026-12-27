@@ -1,11 +1,11 @@
 //! Tests against made-up backups, encrypted the way Apple does it.
 
-use std::time::Duration;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use aes_kw::{KeyInit, KwAes256};
 use crabapple::backup::crypto::{aes_encrypt_cbc_with_padding, derive_key_from_password};
 use imessage_database::{
-    plist::{Date, Uid},
+    plist::{Date, Dictionary, Uid},
     rusqlite::params,
 };
 
@@ -313,7 +313,10 @@ fn refuses_a_backup_that_was_replaced_or_has_no_messages() {
     let mut fake = Fake::new(dir.path().join("backup"), true);
     fake.write();
     let result = fake.unlock().open(&work, |_, _| {});
-    assert!(matches!(result, Err(BackupError::NoMessages)));
+    assert!(matches!(
+        result,
+        Err(IngestError::Backup(BackupError::NoMessages))
+    ));
 
     fake.messages(database(dir.path()).0);
     fake.write();
@@ -321,8 +324,86 @@ fn refuses_a_backup_that_was_replaced_or_has_no_messages() {
     fake.made_at += 1;
     fake.status("finished");
     let result = unlocked.open(&work, |_, _| {});
-    assert!(matches!(result, Err(BackupError::Changed)));
+    assert!(matches!(
+        result,
+        Err(IngestError::Backup(BackupError::Changed))
+    ));
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+}
+
+#[test]
+fn a_backup_must_say_it_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(dir.path().join("backup"), true);
+    fake.write();
+    let status = fake.folder.join("Status.plist");
+    dictionary([("Date", Value::Date(Date::from(UNIX_EPOCH)))])
+        .to_file_binary(&status)
+        .unwrap();
+    assert!(matches!(read(&fake.folder), Err(BackupError::Unfinished)));
+    fs::write(&status, "damaged").unwrap();
+    assert!(matches!(
+        read(&fake.folder),
+        Err(BackupError::Unreadable(_))
+    ));
+    fs::remove_file(&status).unwrap();
+    assert!(matches!(
+        read(&fake.folder),
+        Err(BackupError::Unreadable(_))
+    ));
+}
+
+#[test]
+fn a_decrypted_copy_that_stays_behind_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fake = Fake::new(dir.path().join("backup"), true);
+    fake.messages(database(dir.path()).0);
+    fake.write();
+    let work = dir.path().join("work");
+    let lock = |mode| {
+        for entry in fs::read_dir(&work).unwrap() {
+            let private = fs::Permissions::from_mode(mode);
+            fs::set_permissions(entry.unwrap().path(), private).unwrap();
+        }
+    };
+    let result = fake.unlock().open(&work, |_, _| {
+        // A new backup starts, and nothing in our folder can be deleted.
+        fake.status("new");
+        lock(0o500);
+    });
+    lock(0o700);
+    let Err(IngestError::AfterSnapshot { path, .. }) = result else {
+        panic!("not reported");
+    };
+    assert!(path.unwrap().starts_with(work.canonicalize().unwrap()));
+}
+
+#[test]
+fn an_index_cannot_lead_out_of_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::write(&outside, "secret").unwrap();
+    let mut fake = Fake::new(dir.path().join("backup"), false);
+    fake.messages(database(dir.path()).0);
+    fake.write();
+    let index = Connection::open(fake.folder.join("Manifest.db")).unwrap();
+    for (id, name) in [(outside.to_str().unwrap(), "a"), ("../../outside", "b")] {
+        index
+            .execute(
+                "INSERT INTO Files VALUES (?1, 'MediaDomain', ?2, 1, ?3)",
+                params![id, format!("Library/SMS/{name}"), fake.metadata(6)],
+            )
+            .unwrap();
+    }
+    index.close().unwrap();
+    let contents = fake
+        .unlock()
+        .open(&dir.path().join("work"), |_, _| {})
+        .unwrap();
+    for name in ["a", "b"] {
+        let found = contents.attachment(&format!("~/Library/SMS/{name}"));
+        assert!(found.unwrap().is_none());
+    }
 }
 
 #[test]

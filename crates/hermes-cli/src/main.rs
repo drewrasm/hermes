@@ -423,15 +423,11 @@ fn choose_backup() -> Result<BackupInfo, ExitCode> {
 
 fn describe(info: &BackupInfo) -> String {
     // Anyone could have named the device anything.
-    let name: String = info
-        .device_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let name = printable(&info.device_name);
     format!(
         "{}, iOS {}, made on {}{}",
         name.trim(),
-        info.ios_version,
+        printable(&info.ios_version),
         ingest::format_day(info.made_at_ms),
         if info.encrypted {
             ""

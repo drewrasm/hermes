@@ -173,7 +173,7 @@ impl Files<'_> {
         if !wanted.is_empty() {
             on_progress(Progress::new(Stage::Files, wanted.len(), wanted.len()));
         }
-        Ok(())
+        self.require_same_source()
     }
 
     /// Copy one file into place, unless we have its bytes already. Returns
@@ -225,10 +225,23 @@ impl Files<'_> {
         }))
     }
 
+    /// Fail if a new iPhone backup has replaced the one we're reading.
+    fn require_same_source(&self) -> Result<(), IngestError> {
+        match self.root.changed() {
+            true => Err(IngestError::Backup(BackupError::Changed)),
+            false => Ok(()),
+        }
+    }
+
     /// Save what we found out about a batch of attachments.
     fn record(&mut self, batch: &mut Vec<(String, Outcome)>) -> Result<(), IngestError> {
         if batch.is_empty() {
             return Ok(());
+        }
+        // What we read may be from another backup than the messages.
+        if let Err(changed) = self.require_same_source() {
+            batch.clear();
+            return Err(changed);
         }
         // Each file has been handed to the drive. This makes the drive write
         // out everything it was handed, which is too slow to do for each.
@@ -323,7 +336,18 @@ pub(crate) fn find<'a>(
                 return Err(Outcome::Missing("empty file"));
             }
             let original = match backup.plain_path(&entry) {
-                Some(path) => Original::File(path),
+                Some(path) => {
+                    let failed = |err: io::Error| Outcome::Unreadable(err.kind().to_string());
+                    // It could be a link to any file on this Mac.
+                    let real = path.canonicalize().map_err(failed)?;
+                    if !real.starts_with(backup.folder().canonicalize().map_err(failed)?) {
+                        return Err(Outcome::Unreadable("outside the backup".into()));
+                    }
+                    if fs::metadata(&real).map_err(failed)?.len() != size {
+                        return Err(Outcome::Unreadable("not as long as the backup says".into()));
+                    }
+                    Original::File(real)
+                }
                 None => Original::Encrypted(backup, Box::new(entry)),
             };
             return Ok((original, size));

@@ -26,10 +26,11 @@ use crabapple::{
     error::BackupError as LibraryError,
 };
 use imessage_database::{
-    plist::{Dictionary, Value},
+    plist::Value,
     rusqlite::{Connection, OptionalExtension},
 };
 
+use crate::ingest::IngestError;
 use crate::snapshot::{self, SnapshotError, Staging, available_space};
 
 /// Apple names a file in a backup after the SHA-1 of its domain and path. This is
@@ -176,27 +177,21 @@ pub fn read(folder: &Path) -> Result<BackupInfo, BackupError> {
     })
 }
 
-/// When a finished backup was made. `Status.plist` changes with every backup; the
-/// date in `Manifest.plist` can be from an earlier one.
+/// When a finished backup was made. From `Status.plist`, which changes with every
+/// backup: the date in `Manifest.plist` can be from an earlier one.
 fn made_at_ms(folder: &Path) -> Result<i64, BackupError> {
-    let load = |name: &str| -> Option<Dictionary> {
-        Value::from_file(folder.join(name)).ok()?.into_dictionary()
-    };
-    let date = |from: &Dictionary| {
-        let date: SystemTime = from.get("Date")?.as_date()?.into();
-        Some(date.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
-    };
-    let status = load("Status.plist");
-    let state = status
-        .as_ref()
-        .and_then(|status| status.get("SnapshotState"));
-    if state.is_some_and(|state| state.as_string() != Some("finished")) {
+    let status = Value::from_file(folder.join("Status.plist"))
+        .ok()
+        .and_then(Value::into_dictionary)
+        .ok_or_else(|| BackupError::Unreadable("its status is missing or damaged".into()))?;
+    if status.get("SnapshotState").and_then(Value::as_string) != Some("finished") {
         return Err(BackupError::Unfinished);
     }
     status
-        .as_ref()
-        .and_then(date)
-        .or_else(|| date(&load("Manifest.plist")?))
+        .get("Date")
+        .and_then(Value::as_date)
+        .and_then(|date| SystemTime::from(date).duration_since(UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as i64)
         .ok_or_else(|| BackupError::Unreadable("it has no date".into()))
 }
 
@@ -230,19 +225,35 @@ impl Unlocked {
     pub(crate) fn open(
         &self,
         folder: &Path,
+        on_progress: impl FnMut(u64, u64),
+    ) -> Result<Contents, IngestError> {
+        let workspace = snapshot::workspace(folder).map_err(BackupError::from)?;
+        let place = workspace.folder.clone();
+        let mut excluded_from_backups = true;
+        self.fill(workspace, &mut excluded_from_backups, on_progress)
+            .map_err(|err| {
+                // Deleted by now, unless that failed too.
+                let leftover = fs::symlink_metadata(&place).is_ok().then_some(place);
+                IngestError::Backup(err).after_snapshot(leftover, excluded_from_backups)
+            })
+    }
+
+    fn fill(
+        &self,
+        workspace: Staging,
+        excluded_from_backups: &mut bool,
         mut on_progress: impl FnMut(u64, u64),
     ) -> Result<Contents, BackupError> {
         let index = self.info.folder.join("Manifest.db");
         let index_size = fs::metadata(&index)
             .map_err(|err| BackupError::Io(index, err))?
             .len();
-        let workspace = snapshot::workspace(folder)?;
         let index = workspace.folder.join("Manifest.db");
         let wal_path = workspace.folder.join("chat.db-wal");
         let index_file = create(&index)?;
         let wal_file = create(&wal_path)?;
         // Before anything is in them.
-        let excluded_from_backups =
+        *excluded_from_backups =
             snapshot::exclude_from_backups(&[&workspace.path, &wal_path, &index]);
         // Not `Backup::open`: it would decrypt the index to a shared temporary
         // folder, and open one that isn't encrypted for writing.
@@ -259,7 +270,7 @@ impl Unlocked {
                 },
             },
             made_at_ms: self.info.made_at_ms,
-            excluded_from_backups,
+            excluded_from_backups: *excluded_from_backups,
             workspace,
         };
         contents.require_space(index_size)?;
@@ -270,6 +281,9 @@ impl Unlocked {
             &mut |_| {},
         )?;
         let db = Connection::open(&index).map_err(LibraryError::from)?;
+        // Side files wouldn't be left out of Time Machine.
+        db.pragma_update(None, "journal_mode", "MEMORY")
+            .map_err(LibraryError::from)?;
         // Apple's index has one on the path too, but we can't count on it.
         db.execute_batch("CREATE INDEX IF NOT EXISTS hermes_path ON Files (relativePath, domain)")
             .map_err(LibraryError::from)?;
@@ -390,9 +404,16 @@ impl Contents {
             .and_then(|mut find| find.query_row([path], |r| r.get(0)).optional())
             .map_err(LibraryError::from)?;
         match id {
-            Some(id) if id.len() > 2 && id.is_ascii() => Ok(Some(self.backup.get_file(&id)?)),
+            // It becomes a path, so it must not lead out of the backup.
+            Some(id) if id.len() > 2 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                Ok(Some(self.backup.get_file(&id)?))
+            }
             _ => Ok(None),
         }
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.backup.backup_path
     }
 
     /// Where a file is, if it can be read as it is.
@@ -405,7 +426,8 @@ impl Contents {
     pub fn reader(&self, entry: &BackupFileEntry) -> io::Result<Box<dyn Read + '_>> {
         let size = entry.metadata.size;
         if let Some(path) = self.plain_path(entry) {
-            return Ok(Box::new(fs::File::open(path)?));
+            let from = fs::File::open(path)?;
+            return Ok(Box::new(Exactly { from, left: size }));
         }
         if size == 0 {
             return Ok(Box::new(io::empty()));

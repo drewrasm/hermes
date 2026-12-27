@@ -1466,27 +1466,62 @@ fn a_file_that_cannot_be_decrypted_is_noted_and_tried_again() {
 
 #[test]
 fn a_backup_replaced_while_copying_stops_the_run() {
+    // Whether or not the file can still be read.
+    for damaged in [true, false] {
+        let mut world = World::new();
+        world.apple(
+            "INSERT INTO attachment (guid, filename, total_bytes)
+             VALUES ('PHN-1', '~/Library/SMS/Attachments/p.heic', 5)",
+        );
+        let mut fake = crate::iphone::tests::Fake::new(world.dir.path().join("backup"), true);
+        fake.attachment("p.heic", b"photo");
+        let id = fake.files[0].0.clone();
+        fake.messages(fs::read(world.dir.path().join("apple.db")).unwrap());
+        fake.write();
+        let unlocked = fake.unlock();
+        let work = world.dir.path().join("work");
+        let result = run_backup(&mut world.archive, &unlocked, &work, &mut |now| {
+            if now.stage == Stage::Files && now.done == 0 {
+                fake.status("new");
+                if damaged {
+                    fs::write(fake.path(&id), [0; 32]).unwrap();
+                }
+            }
+        });
+        let Err(IngestError::Files(err)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(matches!(*err, IngestError::Backup(BackupError::Changed)));
+        assert_ne!(world.status("PHN-1"), "stored");
+        assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn files_of_an_unencrypted_backup_are_checked() {
     let mut world = World::new();
     world.apple(
-        "INSERT INTO attachment (guid, filename, total_bytes)
-         VALUES ('PHN-1', '~/Library/SMS/Attachments/p.heic', 5)",
+        "INSERT INTO attachment (guid, filename, total_bytes) VALUES
+             ('LINK', '~/Library/SMS/Attachments/link.heic', 5),
+             ('SHORT', '~/Library/SMS/Attachments/short.heic', 5)",
     );
-    let mut fake = crate::iphone::tests::Fake::new(world.dir.path().join("backup"), true);
-    fake.attachment("p.heic", b"photo");
-    let id = fake.files[0].0.clone();
+    let mut fake = crate::iphone::tests::Fake::new(world.dir.path().join("backup"), false);
+    fake.attachment("link.heic", b"photo");
+    fake.attachment("short.heic", b"photo");
     fake.messages(fs::read(world.dir.path().join("apple.db")).unwrap());
     fake.write();
-    let unlocked = fake.unlock();
+    let outside = world.dir.path().join("outside");
+    fs::write(&outside, "other").unwrap();
+    let link = fake.path(&fake.files[0].0);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(outside, link).unwrap();
+    fs::write(fake.path(&fake.files[1].0), "pho").unwrap();
     let work = world.dir.path().join("work");
-    let result = run_backup(&mut world.archive, &unlocked, &work, &mut |now| {
-        if now.stage == Stage::Files && now.done == 0 {
-            fake.status("new");
-            fs::write(fake.path(&id), [0; 32]).unwrap();
-        }
-    });
-    let Err(IngestError::Files(err)) = result else {
-        panic!("{result:?}");
-    };
-    assert!(matches!(*err, IngestError::Backup(BackupError::Changed)));
-    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+    run_backup(&mut world.archive, &fake.unlock(), &work, &mut |_| {}).unwrap();
+    assert_eq!(world.status("LINK"), "unreadable: outside the backup");
+    assert_eq!(
+        world.status("SHORT"),
+        "unreadable: not as long as the backup says"
+    );
+    assert!(world.blobs().is_empty());
 }
