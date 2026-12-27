@@ -20,6 +20,7 @@ use crate::{
 
 /// An original to read.
 struct Original {
+    guid: String,
     path: PathBuf,
     size: u64,
     /// Hash and size of our copy.
@@ -78,12 +79,15 @@ pub(super) fn check(
         };
         match files::find(root, attachment, Some(attachment.total_bytes)) {
             Ok((path, size)) => originals.push(Original {
+                guid: guid.clone(),
                 path,
                 size,
                 ours,
                 superseded: *superseded,
             }),
-            Err(Outcome::Missing(_)) if ours.is_some() => only_archived += 1,
+            Err(Outcome::Missing(_)) if ours.is_some() || saved_elsewhere(db, guid)? => {
+                only_archived += 1;
+            }
             Err(why) => note(why),
         }
     }
@@ -132,6 +136,7 @@ pub(super) fn check(
     }
 
     for Original {
+        guid,
         path,
         size,
         ours,
@@ -139,7 +144,11 @@ pub(super) fn check(
     } in originals
     {
         match ours {
-            None => counts.not_copied += 1,
+            // Another device may have given us the same file.
+            None => match files::hash(&path) {
+                Ok((found, _)) if have_elsewhere(db, &guid, &found)? => counts.matching += 1,
+                _ => counts.not_copied += 1,
+            },
             Some((sha256, saved)) => match files::hash(&path) {
                 Ok((found, _)) if found == sha256 => {
                     counts.matching += 1;
@@ -174,6 +183,30 @@ pub(super) fn check(
         }
     }
     Ok(counts)
+}
+
+/// Whether we have the file from another device.
+fn saved_elsewhere(db: &Connection, guid: &str) -> Result<bool, IngestError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM attachment a JOIN attachment o
+                   ON coalesce(o.same_as, o.attachment_id) = coalesce(a.same_as, a.attachment_id)
+                 WHERE a.guid = ?1 AND o.copy_status = 'stored')",
+        )?
+        .query_row([guid], |r| r.get(0))?)
+}
+
+/// Whether another device's row for the same item has a file with this hash.
+fn have_elsewhere(db: &Connection, guid: &str, sha256: &str) -> Result<bool, IngestError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM attachment a JOIN attachment o
+                   ON coalesce(o.same_as, o.attachment_id) = coalesce(a.same_as, a.attachment_id)
+                 WHERE a.guid = ?1 AND o.copy_status = 'stored' AND o.blob_sha256 = ?2)",
+        )?
+        .query_row([guid, sha256], |r| r.get(0))?)
 }
 
 /// Replace a damaged file with its original. False if it is still damaged.

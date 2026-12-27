@@ -78,6 +78,14 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 
 Newest first. Each one says what we chose, why, and what we rejected.
 
+### 2026-12-27: Matching chats and attachments across devices (#37)
+
+Checked on one Mac and one iPhone. Rules: `docs/schema.md` > Matching across devices.
+
+- **Chats that share a message are one conversation.** **Why**: message guids match across devices, chat guids don't. The crate's rules already join chats with the same people; this adds groups whose name or members differ.
+- **Attachments match within a message, by a unique name or size**, or when each device has only one. **Why**: a wrong match could report a missing photo as saved, so anything unclear stays unmatched. **Rejected**: position (wrong for most messages with several); bubble alone (wrong for about 1 in 20).
+- **An attachment is saved if we have the file from any device.**
+
 ### 2026-12-27: Sync (#11)
 
 Agreed, not built yet.
@@ -118,7 +126,7 @@ Agreed, not built yet.
 - **Chose**: a `source` table, and `source_state` per source for messages, chats and attachments. Every run names its source and when that snapshot or backup was made. Rules for ingest: `docs/schema.md` > Sources.
 - **Why**: a Mac may have only part of the history, so an iPhone backup will be a second source. With one state per message, reading the Mac would mark iPhone-only messages `gone`.
 - **One raw copy per message**: unsent wins, then the latest edit, then the newest snapshot or backup. **Rejected**: a copy per source (nearly doubles the raw data for messages both devices have).
-- **Still open**: message guids nearly always match between a Mac and an iPhone, but chat and attachment guids don't, so the same chat or attachment from two devices is two rows for now. Linking them is #37, needed before iPhone import (#38).
+- Message guids nearly always match between a Mac and an iPhone, but chat and attachment guids don't, so the same chat or attachment from two devices is two rows. #37 links them.
 
 ### 2026-12-23: Snapshots (#7)
 

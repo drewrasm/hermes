@@ -7,6 +7,7 @@
 //! The rules for combining sources and runs are in `docs/schema.md` > Sources.
 
 pub(crate) mod files;
+mod matches;
 mod merge;
 pub(crate) mod parse;
 pub(crate) mod shape;
@@ -469,7 +470,8 @@ fn save(
     Ok(report)
 }
 
-/// Count which of this source's attachments we have, and why not the others.
+/// Count which of this source's attachments we have, from any device, and why not
+/// the others.
 fn count_attachments(
     db: &Connection,
     source_id: i64,
@@ -477,8 +479,13 @@ fn count_attachments(
     report: &mut Report,
 ) -> Result<(), IngestError> {
     let mut statement = db.prepare(
-        "SELECT coalesce(a.copy_status, 'unparsed'), coalesce(a.missing_detail, 'unknown format'),
-                COUNT(*)
+        "SELECT CASE WHEN EXISTS (
+                         SELECT 1 FROM attachment o
+                         WHERE coalesce(o.same_as, o.attachment_id) =
+                               coalesce(a.same_as, a.attachment_id)
+                           AND o.copy_status = 'stored')
+                     THEN 'stored' ELSE coalesce(a.copy_status, 'unparsed') END,
+                coalesce(a.missing_detail, 'unknown format'), COUNT(*)
          FROM attachment_source s LEFT JOIN attachment a ON a.guid = s.attachment_guid
          WHERE s.source_id = ?1 AND s.source_state != 'gone' GROUP BY 1, 2",
     )?;

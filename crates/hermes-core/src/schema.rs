@@ -14,7 +14,10 @@ use imessage_database::rusqlite::{self, Connection, TransactionBehavior};
 
 /// Ordered, forward-only migrations. Entry `i` takes the database from
 /// version `i` to `i + 1`. Never edit a released entry; add a new one.
-pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_link_devices.sql"),
+];
 
 /// The version a database is at after every migration here has run.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -289,6 +292,34 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
         migrate(&mut conn).unwrap();
         assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// Archives from before #37 exist, so this one step is worth checking.
+    #[test]
+    fn upgrades_an_archive_with_attachments_in_it() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO source VALUES (1, 'mac', 'A');
+             INSERT INTO ingest_run (run_id, source_id, source_as_of_ms, kind, status,
+                                     started_at_ms, imessage_database_version, source_columns)
+                 VALUES (1, 1, 900, 'ingest', 'complete', 1000, '5.0.1', '{}');
+             INSERT INTO attachment_raw (guid, captured_run_id, parse_version, row_json)
+                 VALUES ('A', 1, 1, '{}'), ('B', 1, 1, '{}');
+             INSERT INTO attachment (guid, media_kind, copy_status, last_checked_run_id)
+                 VALUES ('A', 'image', 'missing', 1), ('B', 'image', 'missing', 1);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM attachment"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(same_as) FROM attachment"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM v_attachment_problem"), 2);
+        assert_rejected(&conn, "UPDATE attachment SET same_as = 2 WHERE guid = 'A'");
     }
 
     #[test]
