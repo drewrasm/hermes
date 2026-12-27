@@ -222,7 +222,9 @@ Delete what points at a raw row (its `*_source` rows and links) before the row i
 `ON DELETE CASCADE`, so forgetting one is an error rather than a silent loss.
 
 `secure_delete` and FTS5's `secure-delete` are on, so the bytes leave the database file too; a test
-checks this. In WAL mode the old pages also stay in the `-wal` file until a checkpoint.
+checks this. In WAL mode the old pages also stay in the `-wal` file until a checkpoint,
+so ingest runs `wal_checkpoint(TRUNCATE)` right after saving messages, and any writer does when it closes the
+archive. A reader in the middle of a query can block that; the next writer then does it.
 
 ## Attachments
 
@@ -276,6 +278,15 @@ with the message; triggers can't, because `extras` spans tables. It can be rebui
   app and a sync can open a new archive at the same time. `0001` can change until the first release.
 - `migrate` refuses an archive from a newer Hermes, and any non-empty database without our
   `application_id`. That includes `chat.db`, which we must never write to.
+
+## Reading while writing
+
+The database is in WAL mode, so the app can read the last finished save while a sync writes. There is one
+writer at a time, which locks the archive's folder. Verify takes that lock too; other readers don't. They keep
+each transaction short, so the `-wal` file can be emptied.
+
+WAL needs shared memory, which network drives don't have. Where the folder can't be locked, a writer switches
+back to a rollback journal and locks the whole database, so there it is one at a time, readers included.
 
 ## SQLite, unencrypted
 
