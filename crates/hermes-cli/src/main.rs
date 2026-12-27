@@ -416,6 +416,7 @@ fn summarize_files(files: &verify::FileCounts) {
     );
     for (what, count) in [
         ("only in the archive now", files.only_archived),
+        ("replaced by a newer one in the archive", files.superseded),
         ("not copied yet", files.not_copied),
         ("grown since they were copied", files.grown),
         ("DIFFERENT from the archive's copy", files.different),

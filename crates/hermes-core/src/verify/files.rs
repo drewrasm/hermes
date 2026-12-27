@@ -23,6 +23,7 @@ struct Original {
     size: u64,
     /// Hash and size of our copy.
     ours: Option<(String, u64)>,
+    superseded: bool,
 }
 
 pub(super) fn check(
@@ -40,7 +41,12 @@ pub(super) fn check(
     };
     let mut only_archived = 0;
     let mut originals = Vec::new();
-    for (guid, attachment) in wanted {
+    for Wanted {
+        guid,
+        attachment,
+        superseded,
+    } in wanted
+    {
         let ours: Option<(String, u64)> = db
             .prepare_cached(
                 "SELECT f.sha256, f.size_bytes FROM attachment a
@@ -53,7 +59,12 @@ pub(super) fn check(
             continue;
         };
         match files::find(root, attachment, Some(attachment.total_bytes)) {
-            Ok((path, size)) => originals.push(Original { path, size, ours }),
+            Ok((path, size)) => originals.push(Original {
+                path,
+                size,
+                ours,
+                superseded: *superseded,
+            }),
             Err(Outcome::Missing(_)) if ours.is_some() => only_archived += 1,
             Err(why) => note(why),
         }
@@ -61,7 +72,12 @@ pub(super) fn check(
     counts.only_archived = only_archived;
 
     let blobs = db
-        .prepare("SELECT sha256, extension, size_bytes FROM file_blob ORDER BY sha256")?
+        // Ingest deletes a file nothing uses before its row, so one of those may
+        // rightly be gone.
+        .prepare(
+            "SELECT sha256, extension, size_bytes FROM file_blob
+             WHERE sha256 NOT IN (SELECT sha256 FROM v_unreferenced_blob) ORDER BY sha256",
+        )?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
         })?
@@ -90,11 +106,18 @@ pub(super) fn check(
         progress(size);
     }
 
-    for Original { path, size, ours } in originals {
+    for Original {
+        path,
+        size,
+        ours,
+        superseded,
+    } in originals
+    {
         match ours {
             None => counts.not_copied += 1,
             Some((sha256, saved)) => match files::hash(&path) {
                 Ok((found, _)) if found == sha256 => counts.matching += 1,
+                Ok(_) if superseded => counts.superseded += 1,
                 Ok((_, now)) if now > saved => counts.grown += 1,
                 Ok(_) => counts.different += 1,
                 // Deleted since we looked for it.
@@ -115,7 +138,13 @@ fn check_blob(path: &Path, sha256: &str, size: u64) -> Result<(), String> {
         io::ErrorKind::NotFound => "not there".to_owned(),
         kind => kind.to_string(),
     };
-    // Ingest never makes links, and one could lead to the original.
+    // Ingest never makes links. One could lead to the original, or anywhere
+    // else outside the archive.
+    for folder in path.ancestors().skip(1).take(2) {
+        if fs::symlink_metadata(folder).map_err(failed)?.is_symlink() {
+            return Err("in a linked folder".into());
+        }
+    }
     let found = fs::symlink_metadata(path).map_err(failed)?;
     if !found.is_file() {
         return Err("not a file".into());

@@ -568,3 +568,66 @@ fn files_we_cannot_check_do_not_pass() {
         ["no attachment folder given", "unknown format"]
     );
 }
+
+#[test]
+fn files_outside_the_archive_do_not_count() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let outside = world.dir.path().join("outside");
+    for folder in [
+        blob.parent().unwrap(),
+        &world.archive.folder().join("blobs"),
+    ] {
+        fs::rename(folder, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, folder).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), b"hello");
+        let report = world.verify(1000);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!(reasons(&report.files.damaged), ["in a linked folder"]);
+        fs::remove_file(folder).unwrap();
+        fs::rename(&outside, folder).unwrap();
+    }
+    assert_eq!(world.verify(1000).verdict(), Verdict::Verified);
+}
+
+/// As ingest would, which keeps the newer file.
+#[test]
+fn an_older_snapshot_may_name_another_file() {
+    let mut world = World::new();
+    world.attachment("ATT", "new.png");
+    world.file("new.png", "the new one");
+    let old = world.file("old.png", "old");
+    world.read(2000);
+    world.apple("UPDATE attachment SET filename = '~/Library/Messages/Attachments/old.png';");
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified, "{report:#?}");
+    assert_eq!(report.files.superseded, 1);
+    // A newer one that names another file is a change we missed.
+    assert_eq!(world.verify(3000).verdict(), Verdict::NotVerified);
+
+    // The same file with other contents is no older version.
+    world.apple(
+        "UPDATE attachment SET filename = '~/Library/Messages/Attachments/new.png', uti = 'x';",
+    );
+    fs::remove_file(old).unwrap();
+    world.file("new.png", "THE NEW ONE");
+    let report = world.verify(1000);
+    assert_eq!((report.attachments.kept, report.files.different), (1, 1));
+}
+
+/// Ingest stopped between deleting a file nothing uses and its row.
+#[test]
+fn a_file_nothing_uses_may_be_gone() {
+    let mut world = World::new();
+    world.read(1000);
+    world.break_archive(&format!(
+        "INSERT INTO file_blob VALUES ('{}', NULL, 5, 0)",
+        "a".repeat(64)
+    ));
+    let report = world.verify(1000);
+    assert_eq!(report.verdict(), Verdict::Verified);
+    assert_eq!(report.files.archived, 0);
+}

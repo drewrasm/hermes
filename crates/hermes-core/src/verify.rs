@@ -78,7 +78,7 @@ impl Counts {
 /// What we found about attachment files.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileCounts {
-    /// Files in the archive, whichever source they came from.
+    /// Files in the archive that an attachment uses, whichever source it is from.
     pub archived: u64,
     /// Those that are gone, or not what we saved, by reason.
     pub damaged: BTreeMap<String, u64>,
@@ -93,6 +93,8 @@ pub struct FileCounts {
     /// The original differs from our copy, and hasn't grown. Ingest won't
     /// replace ours, as we can't tell which one is right.
     pub different: u64,
+    /// Fine: an older snapshot names another file than the newer row we kept.
+    pub superseded: u64,
     /// No file on this Mac and none in the archive, by reason. It may be in
     /// iCloud, or expired.
     pub missing: BTreeMap<String, u64>,
@@ -381,8 +383,14 @@ struct Links {
     unsent: HashSet<i64>,
 }
 
-/// An attachment's guid, and what the crate made of its row.
-type Wanted = (String, Option<Attachment>);
+/// An attachment whose file we should have.
+struct Wanted {
+    guid: String,
+    /// `None` if we can't read its row.
+    attachment: Option<Attachment>,
+    /// The archive rightly has a newer row, which names another file.
+    superseded: bool,
+}
 
 struct Verify<'a> {
     src: &'a Connection,
@@ -575,8 +583,7 @@ impl Verify<'_> {
         Ok(counts)
     }
 
-    /// Also returns the attachments whose files we should have. Those we can't
-    /// read the row of are `None`.
+    /// Also returns the attachments whose files we should have.
     fn attachments(&self, links: &Links) -> Result<(Counts, Vec<Wanted>), IngestError> {
         let mut wanted = Vec::new();
         let highest = self.highest(&ATTACHMENT)?;
@@ -601,13 +608,21 @@ impl Verify<'_> {
                     counts.unsent += 1;
                 } else {
                     self.absent(&mut counts, rowid, highest);
-                    wanted.push((guid.clone(), parsed));
+                    wanted.push(Wanted {
+                        guid: guid.clone(),
+                        attachment: parsed,
+                        superseded: false,
+                    });
                 }
                 continue;
             };
-            wanted.push((guid.clone(), parsed));
             let mut differs = differences(ATTACHMENT.apple, &raw, &saved);
             let kept = !differs.is_empty() && self.newer(&saved, parses);
+            wanted.push(Wanted {
+                guid: guid.clone(),
+                attachment: parsed,
+                superseded: kept && differs.iter().any(|name| name == "attachment.filename"),
+            });
             if kept {
                 differs.clear();
             }
