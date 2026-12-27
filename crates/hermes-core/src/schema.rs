@@ -17,6 +17,7 @@ use imessage_database::rusqlite::{self, Connection, TransactionBehavior};
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_link_devices.sql"),
+    include_str!("../migrations/0003_contacts.sql"),
 ];
 
 /// The version a database is at after every migration here has run.

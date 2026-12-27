@@ -1,7 +1,7 @@
 # Hermes database schema
 
 Design for [#8](https://github.com/drewrasm/hermes/issues/8), agreed table by table. The DDL is
-[`0001_initial.sql`](../crates/hermes-core/migrations/0001_initial.sql), loaded in tests by
+in [`migrations/`](../crates/hermes-core/migrations), loaded in tests by
 `crates/hermes-core/src/schema.rs` with made-up rows only. [`GLOSSARY.md`](../GLOSSARY.md) has the
 short version of each decision.
 
@@ -27,6 +27,8 @@ message ─▶ chat, handle                       │                        mes
   ├─ message_attachment ─▶ attachment ─▶ file_blob
   └─ message_fts                    ▲
 reaction ─▶ chat, handle, (sticker) ┘        ingest_run ─▶ source
+
+handle ◀─ handle_contact ─▶ contact
 
 message_raw ◀─ message_source ─▶ source      (same for chat_source, attachment_source)
 
@@ -182,8 +184,27 @@ twice is two items).
 Merging never changes `handle` or `chat` rows apart from which person or conversation they point to,
 so it can always be redone.
 
-**Limit**: Apple stopped issuing `person_centric_id` to new senders, so a person's phone and email
-usually stay two people. Matching them through Contacts is #32, as are display names.
+### Contacts
+
+Apple stopped issuing `person_centric_id` to new senders, so a person's phone and email would usually
+stay two people. Contacts (#32) joins them and gives them a name.
+
+- `contact`: the name on a contact card that matched one of our handles, keyed on Contacts' own id.
+  Other cards are never saved.
+- `handle_contact`: which card a handle is on, and `is_shared` if several cards have the address.
+
+**Rules (ingest)**:
+
+- Handles on the same card are one person, unless `is_shared`. This adds to the crate's
+  `HandleGroups`, before the merge rules above.
+- An address that is on no card now keeps the link and name it had. One that moved to another card
+  follows it.
+- Contacts are read as they are now, also when the snapshot is old or the
+  messages are from another Mac or an iPhone.
+- A person whose cards differ gets the name from the oldest handle that isn't shared.
+
+**Consequence**: a group whose members turn out to be one person becomes part of the conversation
+with that person, by the crate's rule that the same people are the same conversation.
 
 ## Messages
 

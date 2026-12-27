@@ -15,6 +15,9 @@ use imessage_database::{
     },
 };
 
+use super::people::Cards;
+use crate::contacts::Book;
+
 /// The crate uses 32-bit ids, like Apple's.
 fn small(id: i64) -> rusqlite::Result<i32> {
     i32::try_from(id).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, id))
@@ -84,12 +87,14 @@ pub(super) struct NewHandle {
 /// for each of `found`, in order.
 ///
 /// An older snapshot (`fill_only`) can't change a person id we already have. No
-/// id means Apple hasn't worked out who it is, so it never clears one.
+/// id means Apple hasn't worked out who it is, so it never clears one. Contacts
+/// are as they are now, however old the snapshot is.
 pub(super) fn save_handles(
     tx: &Transaction<'_>,
     run_id: i64,
     found: &[NewHandle],
     fill_only: bool,
+    book: Option<&Book>,
 ) -> rusqlite::Result<Vec<i64>> {
     let mut known: HashMap<(String, String), i64> = HashMap::new();
     let mut people: BTreeMap<i64, i64> = BTreeMap::new();
@@ -141,7 +146,10 @@ pub(super) fn save_handles(
     }
 
     let new: HashMap<i64, &NewHandle> = new.into_iter().collect();
-    let labels = HandleGroups::from_rows(&rows).finalize();
+    let cards = Cards::find(tx, &rows, book)?;
+    let mut handle_groups = HandleGroups::from_rows(&rows);
+    cards.join(&mut handle_groups);
+    let labels = handle_groups.finalize();
     // Row 0 is the crate's stand-in for the user, who isn't a handle here.
     let groups = groups_from(labels.into_iter().filter(|(member, _)| *member != 0));
     for (members, assignment) in groups.iter().zip(assign(&groups, &people)) {
@@ -182,6 +190,7 @@ pub(super) fn save_handles(
             };
         }
     }
+    cards.save(tx)?;
     Ok(ids)
 }
 

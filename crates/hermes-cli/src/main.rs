@@ -7,6 +7,7 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use hermes_core::{
     archive::Archive,
+    contacts,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
     iphone::{self, BackupError, BackupInfo, Unlocked},
     read::{Conversation, Kind, PreviewContent, Reader, Section, Sender},
@@ -229,7 +230,7 @@ fn print_conversation(out: &mut impl Write, c: &Conversation) -> io::Result<()> 
         let sender = match &preview.sender {
             Sender::Me => "You: ".into(),
             // In a conversation with one person, it's clear who.
-            Sender::Person(person) if c.is_group => format!("{}: ", person.label()),
+            Sender::Person(person) if c.is_group => format!("{}: ", person.short_label()),
             Sender::Person(_) | Sender::Unknown => String::new(),
         };
         write!(out, " | {}", printable(&format!("{sender}{content}")))?;
@@ -312,8 +313,16 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
         Err(failed) => return failed,
     };
     introduce(&archive, mac_name(mac));
+    let contacts = contacts::default_folder();
     let result = with_progress(|on_progress| {
-        ingest::run(&mut archive, input, mac, attachment_root, on_progress)
+        ingest::run(
+            &mut archive,
+            input,
+            mac,
+            attachment_root,
+            contacts.as_deref(),
+            on_progress,
+        )
     });
     if let Err(IngestError::UnknownMac) = result {
         eprintln!("Nothing was saved: {}", IngestError::UnknownMac);
@@ -368,8 +377,9 @@ fn ingest_iphone(folder: &Path, backup: Option<PathBuf>) -> ExitCode {
         Err(failed) => return failed,
     };
     introduce(&archive, "this iPhone backup");
+    let contacts = contacts::default_folder();
     finish_ingest(with_progress(|on_progress| {
-        ingest::run_iphone(&mut archive, &backup, on_progress)
+        ingest::run_iphone(&mut archive, &backup, contacts.as_deref(), on_progress)
     }))
 }
 
@@ -768,6 +778,13 @@ fn summarize(report: &Report) {
         );
     }
     println!("Conversations: {}", report.conversations);
+    println!(
+        "People: {} ({} in Contacts)",
+        report.people, report.people_in_contacts
+    );
+    if let Some(problem) = report.contacts_problem {
+        eprintln!("Warning: names from Contacts were not updated: {problem}.");
+    }
     println!(
         "Attachments: {}, with {} files in the archive ({} copied now, {})",
         report.attachments_seen,
