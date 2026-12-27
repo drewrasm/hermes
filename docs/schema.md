@@ -171,7 +171,7 @@ usually stay two people. Matching them through Contacts is #32, as are display n
 - `reaction` keeps every add and remove. Working out what a message shows now is the read API's job.
   Votes and other messages that point at a message are `kind = 'other'` in `message`.
 
-### How changes land (feeds #11)
+### How changes land
 
 | In the source | In the archive |
 |---|---|
@@ -183,8 +183,11 @@ usually stay two people. Matching them through Contacts is #32, as are display n
 
 Old rows change, and ROWIDs differ between devices, so sync can't just read past the last ROWID.
 Mark rows `gone` only after a run that read the whole source, and only for that source.
-If some syncs read only part of it, #11 must also record which runs read everything: an older snapshot
-may not undo what a full read found missing.
+Every sync reads all of it (#11), so each complete run can do this, unless its snapshot is older than one
+we already read from that source (see Sources).
+
+`gone` means the row left that source, not that the user deleted it. With Messages in iCloud on, a
+device may keep only some messages locally, so don't show `gone` as "deleted".
 
 ### Unsent content is removed
 

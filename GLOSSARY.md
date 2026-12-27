@@ -22,7 +22,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Source**: a device messages are read from. Today that's a Mac's `chat.db`; later also an iPhone, through its backups. Two backups of one iPhone are one source.
 - **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7). A full, unencrypted copy of the messages, so it is kept only as long as needed.
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
-- **Sync**: snapshot plus ingest of only what changed since last time. Runs in the background (#11).
+- **Sync**: a repeat ingest into an archive that already exists. Reads the whole source, writes only what changed (#11). Not built yet.
 - **Verify**: proving every message and attachment in the source is in the archive (#10). It says nothing about what is only on an iPhone or in iCloud.
 - **Safe to free up**: what Hermes tells the user only after verify passes with nothing missing, and the iPhone was compared too (#38). Never shown while iCloud-only items are missing (#28). `hermes verify` never says it.
 - **Doctor**: diagnostics about the source and archive, such as access and counts (`hermes doctor`).
@@ -32,7 +32,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **`chat.db`**: the SQLite database Messages keeps at `~/Library/Messages/chat.db`. Apple's, live, constantly written to (WAL mode). Hermes only reads it.
 - **Attachments folder**: `~/Library/Messages/Attachments`, where the files `chat.db` points to live. Some referenced files are missing (expired, offloaded to iCloud, or never downloaded).
 - **Full Disk Access (FDA)**: the macOS permission needed to read `chat.db` and the Contacts database. Without it, opening the file fails with "permission denied". Granted per app in System Settings > Privacy & Security > Full Disk Access.
-- **iCloud-only**: messages or attachments that exist in iCloud but not on this Mac. Hermes cannot read them; the user has to download them first (Messages > conversation Info > download attachments) (#28).
+- **iCloud-only**: messages or attachments that exist in iCloud but not on this device. With Messages in iCloud on, a device (iPhone or Mac) may store only the most recently accessed messages, according to Apple. Hermes cannot read the rest; the user has to download them first (Messages > conversation Info > download attachments) (#28).
 - **guid**: Apple's ID for a message, chat or attachment. Message guids nearly always match between a Mac and an iPhone. Chat and attachment guids don't, so they identify a row only within one source (#37). Stable across syncs. Hermes keys its own data on these.
 - **ROWID**: SQLite's row number in `chat.db`. Not stable across devices; don't use it as an identity.
 - **Handle**: one address (phone number or email) on one service. One person can have many handles.
@@ -77,6 +77,17 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-27: Sync (#11)
+
+Agreed, not built yet.
+
+- **Every sync reads the whole source**, using ingest's code, and writes only what changed. **Why**: edits, unsends, tapbacks and deletions change old rows, and a repeat run over 100,000 made-up messages takes about 5 s. **Rejected**: reading only what changed (easy to miss something, for little gain).
+- **`hermes sync` never creates an archive**; it stops if there isn't one. **Why**: with the archive's drive unplugged, a background `ingest` could start a second archive in its place. **Rejected**: scheduling `ingest`.
+- **Weekly, plus "Sync now"**, and after waking if the Mac was asleep. **Why**: deleted messages usually stay recoverable for about 30 days, which leaves room for a missed run. **Rejected**: daily, hourly or on every change (more work than a partial source is worth). **Cost**: short-lived content, such as expiring voice messages, is more likely to be missed.
+- **Notify only when the user has to act**: at once if Full Disk Access is lost or the disk is full; after 2 weeks without a successful sync if the drive is unplugged. **Rejected**: after every failure (noisy).
+- **A Mac's `chat.db` is never assumed to be complete.** Sync catches new messages; an iPhone backup (#38) adds what the Mac lacks. A backup may be incomplete too: see iCloud-only.
+- **The background job waits for the app shell decision**, because that decides how it gets Full Disk Access.
 
 ### 2026-12-27: Verify (#10)
 
@@ -170,6 +181,6 @@ Reviewed table by table. Full design in `docs/schema.md`; DDL in `crates/hermes-
 ### Open
 
 - **Schema facts to check on a real `chat.db`** (#8): listed at the end of `docs/schema.md`.
-- **Incremental sync approach** (#11).
+- **How complete a Mac and an iPhone backup are** with Messages in iCloud on (#28, #38).
 - **App shell**: the earlier prototype used Tauri; not formally decided yet.
 - Display decisions: #12–#17.
