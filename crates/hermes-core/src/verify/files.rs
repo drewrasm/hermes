@@ -14,14 +14,14 @@ use crate::{
     archive,
     ingest::{
         IngestError, Progress, Stage,
-        files::{self, CopyError, Outcome, Root},
+        files::{self, CopyError, Original, Outcome, Root},
     },
 };
 
 /// An original to read.
-struct Original {
+struct Source<'a> {
     guid: String,
-    path: PathBuf,
+    original: Original<'a>,
     size: u64,
     /// Hash and size of our copy.
     ours: Option<(String, u64)>,
@@ -78,9 +78,9 @@ pub(super) fn check(
             continue;
         };
         match files::find(root, attachment, Some(attachment.total_bytes)) {
-            Ok((path, size)) => originals.push(Original {
+            Ok((original, size)) => originals.push(Source {
                 guid: guid.clone(),
-                path,
+                original,
                 size,
                 ours,
                 superseded: *superseded,
@@ -105,7 +105,7 @@ pub(super) fn check(
         })?
         .collect::<Result<Vec<(String, Option<String>, u64)>, _>>()?;
     let total = blobs.iter().map(|(_, _, size)| size).sum::<u64>()
-        + originals.iter().map(|original| original.size).sum::<u64>();
+        + originals.iter().map(|source| source.size).sum::<u64>();
     let mut done = 0;
     let mut progress = |read: u64| {
         done += read;
@@ -135,9 +135,9 @@ pub(super) fn check(
         progress(size);
     }
 
-    for Original {
+    for Source {
         guid,
-        path,
+        original,
         size,
         ours,
         superseded,
@@ -145,16 +145,16 @@ pub(super) fn check(
     {
         match ours {
             // Another device may have given us the same file.
-            None => match files::hash(&path) {
+            None => match files::hash_original(&original) {
                 Ok((found, _)) if have_elsewhere(db, &guid, &found)? => counts.matching += 1,
                 _ => counts.not_copied += 1,
             },
-            Some((sha256, saved)) => match files::hash(&path) {
+            Some((sha256, saved)) => match files::hash_original(&original) {
                 Ok((found, _)) if found == sha256 => {
                     counts.matching += 1;
                     if repair
                         && let Some(damage) = damaged.get_mut(&sha256)
-                        && put_back(folder, &path, &sha256, damage)
+                        && put_back(folder, &original, &sha256, damage)
                     {
                         damaged.remove(&sha256);
                         counts.repaired += 1;
@@ -210,7 +210,7 @@ fn have_elsewhere(db: &Connection, guid: &str, sha256: &str) -> Result<bool, Ing
 }
 
 /// Replace a damaged file with its original. False if it is still damaged.
-fn put_back(folder: &Path, original: &Path, sha256: &str, damage: &mut Damaged) -> bool {
+fn put_back(folder: &Path, original: &Original, sha256: &str, damage: &mut Damaged) -> bool {
     if let Damage::Unsure(_) = damage.why {
         damage.not_repaired = Some("it may not be damaged".into());
         return false;

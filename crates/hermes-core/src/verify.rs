@@ -225,7 +225,9 @@ fn run_live(
             report.leftover_snapshot = (!deleted).then_some(made.path);
             Ok(report)
         }
-        Err(err) => Err(err.after_snapshot(&made, deleted)),
+        Err(err) => {
+            Err(err.after_snapshot((!deleted).then_some(made.path), made.excluded_from_backups))
+        }
     }
 }
 

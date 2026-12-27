@@ -19,8 +19,9 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - **Reaction**: a tapback event, added or removed, in our `reaction` table.
 - **Parse version**: our own counter, per message, for which interpretation of Apple's data produced the parsed columns. Separate from the schema version.
 - **Copy status**: whether an attachment's bytes are in the archive: `stored`, `missing` or `unreadable`. One whose row didn't parse is reported as `unparsed`.
-- **Source**: a device messages are read from. Today that's a Mac's `chat.db`; later also an iPhone, through its backups. Two backups of one iPhone are one source.
+- **Source**: a device messages are read from. A Mac's `chat.db`, or an iPhone, through its backups. Two backups of one iPhone are one source.
 - **Snapshot**: a consistent point-in-time copy of `chat.db`, made with SQLite's backup API, never a plain file copy (#7). A full, unencrypted copy of the messages, so it is kept only as long as needed.
+- **iPhone backup**: a copy of an iPhone that Finder makes on the Mac, in `~/Library/Application Support/MobileSync/Backup`. Usually encrypted with a password of its own. A new backup replaces the previous one of the same iPhone.
 - **Ingest**: parsing a snapshot and writing it into the Hermes database, copying attachments as we go (#9).
 - **Sync**: a repeat ingest into an archive that already exists. Reads the whole source, writes only what changed (#11). Not built yet.
 - **Verify**: proving every message and attachment in the source is in the archive (#10). It says nothing about what is only on an iPhone or in iCloud.
@@ -65,6 +66,7 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
 - `hermes-core::ingest`: saves a snapshot's messages, reactions, chats, people and attachments to the archive, regroups conversations, copies attachment files into `blobs/`, and returns a `Report` of counts. `hermes ingest --archive <folder>` runs it.
+- `hermes-core::iphone`: finds iPhone backups, unlocks them with `crabapple`, and reads the Messages database and attachment files in them. `hermes ingest --iphone --archive <folder>` saves the newest one to the archive.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
 - `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations; `hermes query conversations --archive <folder>` prints them. The rest is #2.
 - No sync or app yet. Those are #45 and the UI epic.
@@ -78,6 +80,17 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-27: iPhone backups (#38)
+
+- **The password is asked for every time and never saved.** **Why**: it opens everything in the backup, not only messages, and importing is rare. **Rejected**: the Keychain.
+- **`hermes ingest --iphone` reads the newest finished backup** and shows its date first. With backups of several devices, it asks which. `--backup <folder>` reads a particular one, such as a copy.
+- **It warns that connecting the iPhone can start a new backup**, which replaces this one. If that happens during an import, the import stops.
+- **`crabapple` decrypts**, by the author of `imessage-database` and pinned like it. Its `Backup::open` isn't used, because it decrypts Apple's index of the backup to a shared temporary folder, and opens one that isn't encrypted for writing.
+- **The decrypted database is always deleted**, also after a failure. **Why**: unlike a Mac's messages, the backup is still there for a retry. Attachments are decrypted straight into the archive.
+- **A decrypted file must be as long as the backup says.** **Why**: about 1 in 256 files decrypted with the wrong key looks valid otherwise.
+- **An attachment's file is looked up by its path in Apple's index.** **Why**: `imessage-database` works out its name in the backup only for paths that start with `~`, and some have the iPhone's full path.
+- **Later**: `hermes verify` for iPhone backups.
 
 ### 2026-12-27: Matching chats and attachments across devices (#37)
 

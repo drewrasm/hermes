@@ -1,5 +1,5 @@
 use std::{
-    io::{self, IsTerminal, Write, stderr, stdout},
+    io::{self, IsTerminal, Write, stderr, stdin, stdout},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use hermes_core::{
     archive::Archive,
     ingest::{self, IngestError, Input, Mac, Progress, Report, Stage},
+    iphone::{self, BackupError, BackupInfo, Unlocked},
     read::{Conversation, Kind, PreviewContent, Reader, Section, Sender},
     snapshot::{self, Destination, SnapshotError},
     source::{self, AccessError, format_file_size},
@@ -59,6 +60,14 @@ enum Command {
         archive: PathBuf,
         #[command(flatten)]
         from: From,
+        /// Read the newest iPhone backup on this Mac instead of its own
+        /// messages. Asks for the backup password, which is never saved
+        #[arg(long, conflicts_with_all = ["input", "source_name", "attachment_root"])]
+        iphone: bool,
+        /// Folder of the backup to read, such as a copy you made, instead of the
+        /// newest one on this Mac
+        #[arg(long, requires = "iphone")]
+        backup: Option<PathBuf>,
         /// Copy of the Messages folder to take attachment files from, if the
         /// messages are from another Mac: the folder with Attachments in it
         #[arg(long)]
@@ -140,8 +149,15 @@ fn main() -> ExitCode {
         Command::Snapshot { db, out } => take_snapshot(db, out),
         Command::Ingest {
             archive,
+            iphone: true,
+            backup,
+            ..
+        } => ingest_iphone(&archive, backup),
+        Command::Ingest {
+            archive,
             from,
             attachment_root,
+            ..
         } => match from.resolve() {
             Some((input, mac)) => run_ingest(&archive, &input, &mac, attachment_root.as_deref()),
             None => no_home(),
@@ -234,11 +250,15 @@ fn no_home() -> ExitCode {
 fn access_failed(err: &AccessError) {
     eprintln!("Access: {err}");
     if *err == AccessError::Denied {
-        eprintln!(
-            "Grant Full Disk Access to the app running Hermes in \
-             System Settings > Privacy & Security > Full Disk Access."
-        );
+        suggest_full_disk_access();
     }
+}
+
+fn suggest_full_disk_access() {
+    eprintln!(
+        "Grant Full Disk Access to the app running Hermes in \
+         System Settings > Privacy & Security > Full Disk Access."
+    );
 }
 
 fn take_snapshot(db: Option<PathBuf>, out: Option<PathBuf>) -> ExitCode {
@@ -287,18 +307,34 @@ fn take_snapshot(db: Option<PathBuf>, out: Option<PathBuf>) -> ExitCode {
 }
 
 fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&str>) -> ExitCode {
-    let mut archive = match Archive::open(folder) {
+    let mut archive = match open_archive(folder) {
         Ok(archive) => archive,
-        Err(err) => {
-            eprintln!("Could not open the archive: {err}");
-            return ExitCode::FAILURE;
-        }
+        Err(failed) => return failed,
     };
-    introduce(&archive, mac);
+    introduce(&archive, mac_name(mac));
+    let result = with_progress(|on_progress| {
+        ingest::run(&mut archive, input, mac, attachment_root, on_progress)
+    });
+    if let Err(IngestError::UnknownMac) = result {
+        eprintln!("Nothing was saved: {}", IngestError::UnknownMac);
+        ask_for_name(input);
+        return ExitCode::FAILURE;
+    }
+    finish_ingest(result)
+}
 
+fn open_archive(folder: &Path) -> Result<Archive, ExitCode> {
+    Archive::open(folder).map_err(|err| {
+        eprintln!("Could not open the archive: {err}");
+        ExitCode::FAILURE
+    })
+}
+
+/// Run something, showing how far it is if someone is watching.
+fn with_progress<T>(run: impl FnOnce(&mut dyn FnMut(Progress)) -> T) -> T {
     let show_progress = stderr().is_terminal();
     let mut last = None;
-    let result = ingest::run(&mut archive, input, mac, attachment_root, |now| {
+    let result = run(&mut |now| {
         if show_progress {
             show(now, &mut last);
         }
@@ -306,6 +342,138 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
     if last.is_some() {
         eprintln!();
     }
+    result
+}
+
+fn ingest_iphone(folder: &Path, backup: Option<PathBuf>) -> ExitCode {
+    let info = match backup {
+        Some(folder) => iphone::read(&folder).map_err(|err| backup_failed(&err)),
+        None => choose_backup(),
+    };
+    let info = match info {
+        Ok(info) => info,
+        Err(failed) => return failed,
+    };
+    println!("iPhone backup: {}", describe(&info));
+    println!(
+        "Connecting the iPhone can start a new backup that replaces this one, \
+         so leave it disconnected until this is done."
+    );
+    let mut archive = match open_archive(folder) {
+        Ok(archive) => archive,
+        Err(failed) => return failed,
+    };
+    let backup = match unlock(&info) {
+        Ok(backup) => backup,
+        Err(failed) => return failed,
+    };
+    introduce(&archive, "this iPhone backup");
+    finish_ingest(with_progress(|on_progress| {
+        ingest::run_iphone(&mut archive, &backup, on_progress)
+    }))
+}
+
+/// The newest backup on this Mac, or if it has backups of several devices, the
+/// newest of the one the user picks.
+fn choose_backup() -> Result<BackupInfo, ExitCode> {
+    let Some(folder) = iphone::default_folder() else {
+        eprintln!("Could not find your home directory; pass --backup <folder>.");
+        return Err(ExitCode::FAILURE);
+    };
+    let mut found = iphone::find(&folder).map_err(|err| backup_failed(&err))?;
+    for (why, count) in &found.skipped {
+        eprintln!("Skipped {count} backup(s): {why}");
+    }
+    match found.newest.len() {
+        0 => {
+            eprintln!(
+                "No iPhone backup found on this Mac. To make one, connect the iPhone, select it \
+                 in Finder, choose \"Back up all of the data on your iPhone to this Mac\", and \
+                 click Back Up Now."
+            );
+            return Err(ExitCode::FAILURE);
+        }
+        1 => return Ok(found.newest.remove(0)),
+        _ => {}
+    }
+    println!("This Mac has backups of more than one device:");
+    for (index, info) in found.newest.iter().enumerate() {
+        println!("  {}. {}", index + 1, describe(info));
+    }
+    if !stdin().is_terminal() {
+        eprintln!("Choose one with --backup <folder>.");
+        return Err(ExitCode::FAILURE);
+    }
+    loop {
+        print!("Which one? [1-{}] ", found.newest.len());
+        let _ = stdout().flush();
+        let mut answer = String::new();
+        if !stdin().read_line(&mut answer).is_ok_and(|read| read > 0) {
+            eprintln!("No backup chosen.");
+            return Err(ExitCode::FAILURE);
+        }
+        match answer.trim().parse::<usize>() {
+            Ok(chosen) if (1..=found.newest.len()).contains(&chosen) => {
+                return Ok(found.newest.remove(chosen - 1));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn describe(info: &BackupInfo) -> String {
+    // Anyone could have named the device anything.
+    let name: String = info
+        .device_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    format!(
+        "{}, iOS {}, made on {}{}",
+        name.trim(),
+        info.ios_version,
+        ingest::format_day(info.made_at_ms),
+        if info.encrypted {
+            ""
+        } else {
+            ", not encrypted"
+        }
+    )
+}
+
+/// Ask for the password, if the backup has one. It is never saved.
+fn unlock(info: &BackupInfo) -> Result<Unlocked, ExitCode> {
+    if !info.encrypted {
+        return iphone::unlock(info, None).map_err(|err| backup_failed(&err));
+    }
+    for _ in 0..3 {
+        let prompt = "Backup password (not shown, never saved): ";
+        let password = rpassword::prompt_password(prompt).map_err(|err| {
+            eprintln!("Could not ask for the backup password: {err}");
+            ExitCode::FAILURE
+        })?;
+        eprintln!("Unlocking the backup...");
+        match iphone::unlock(info, Some(&password)) {
+            Err(BackupError::WrongPassword) => eprintln!("That isn't this backup's password."),
+            result => return result.map_err(|err| backup_failed(&err)),
+        }
+    }
+    eprintln!(
+        "It is the password chosen when backup encryption was turned on. It may differ from \
+         your iPhone's passcode and Apple Account password."
+    );
+    Err(ExitCode::FAILURE)
+}
+
+fn backup_failed(err: &BackupError) -> ExitCode {
+    eprintln!("Could not use the iPhone backup: {err}.");
+    if let BackupError::Denied = err {
+        suggest_full_disk_access();
+    }
+    ExitCode::FAILURE
+}
+
+fn finish_ingest(result: Result<Report, IngestError>) -> ExitCode {
     match result {
         Ok(report) => {
             summarize(&report);
@@ -323,9 +491,6 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
                      Run it again to continue from here."
                 ),
                 err => eprintln!("Nothing was saved: {err}"),
-            }
-            if let IngestError::UnknownMac = cause {
-                ask_for_name(input);
             }
             if let IngestError::AfterSnapshot {
                 path,
@@ -349,14 +514,18 @@ fn run_ingest(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
     }
 }
 
-fn introduce(archive: &Archive, mac: &Mac) {
+fn introduce(archive: &Archive, from: &str) {
     println!("Archive: {}", archive.folder().display());
     if !archive.is_private() {
         eprintln!("Warning: other users of this Mac may be able to read this folder.");
     }
+    println!("Messages from: {from}");
+}
+
+fn mac_name(mac: &Mac) -> &str {
     match mac {
-        Mac::Named(name) => println!("Messages from: {name}"),
-        Mac::This => println!("Messages from: this Mac"),
+        Mac::Named(name) => name,
+        Mac::This => "this Mac",
     }
 }
 
@@ -391,7 +560,7 @@ fn run_verify(
             return ExitCode::FAILURE;
         }
     };
-    introduce(&archive, mac);
+    introduce(&archive, mac_name(mac));
 
     let show_progress = stderr().is_terminal();
     let mut last = None;

@@ -123,7 +123,8 @@ state per message, a full read of the Mac would mark those `gone`.
 **Rejected**: a raw copy per source (nearly doubles the raw data for messages both devices have, for
 little benefit).
 
-Reading iPhone backups isn't built yet (#38).
+An iPhone's `kind` is `iphone_backup` and its `source_key` is the device ID in the backup, so backups
+of one iPhone are one source wherever they are kept.
 
 ## Matching across devices
 

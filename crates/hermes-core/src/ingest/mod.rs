@@ -34,6 +34,7 @@ use self::files::{Files, Root};
 pub use self::shape::ShapeReport;
 use crate::{
     archive::{self, Archive, ArchiveError},
+    iphone::{BackupError, Unlocked},
     snapshot::{self, Destination, Snapshot, SnapshotError},
     source::{self, AccessError},
 };
@@ -140,6 +141,8 @@ pub enum IngestError {
     Access(AccessError),
     Snapshot(SnapshotError),
     Archive(ArchiveError),
+    /// The iPhone backup can't be used.
+    Backup(BackupError),
     /// `table.column` that we can't do without.
     MissingColumns(Vec<String>),
     /// Can't tell which Mac this is, so it needs a name.
@@ -182,6 +185,12 @@ impl From<TableError> for IngestError {
     }
 }
 
+impl From<BackupError> for IngestError {
+    fn from(err: BackupError) -> Self {
+        Self::Backup(err)
+    }
+}
+
 impl From<ArchiveError> for IngestError {
     fn from(err: ArchiveError) -> Self {
         Self::Archive(err)
@@ -194,6 +203,7 @@ impl fmt::Display for IngestError {
             Self::Access(err) => write!(f, "can't read the messages: {err}"),
             Self::Snapshot(err) => write!(f, "could not make a snapshot: {err}"),
             Self::Archive(err) => write!(f, "{err}"),
+            Self::Backup(err) => write!(f, "{err}"),
             Self::MissingColumns(names) => write!(
                 f,
                 "this Messages database is missing columns Hermes needs: {}",
@@ -225,13 +235,17 @@ impl std::error::Error for IngestError {}
 
 impl IngestError {
     /// Add what is left of the snapshot we made, if anything.
-    pub(crate) fn after_snapshot(self, made: &Snapshot, deleted: bool) -> Self {
-        if deleted && made.excluded_from_backups {
+    pub(crate) fn after_snapshot(
+        self,
+        leftover: Option<PathBuf>,
+        excluded_from_backups: bool,
+    ) -> Self {
+        if leftover.is_none() && excluded_from_backups {
             return self;
         }
         Self::AfterSnapshot {
-            path: (!deleted).then(|| made.path.clone()),
-            excluded_from_backups: made.excluded_from_backups,
+            path: leftover,
+            excluded_from_backups,
             err: Box::new(self),
         }
     }
@@ -282,7 +296,14 @@ pub fn run(
     let db = match input {
         Input::Snapshot(path) => {
             let as_of = taken_at_ms(path)?;
-            return save(archive, path, &key, as_of, &root, &mut on_progress);
+            return save(
+                archive,
+                path,
+                Device::Mac(&key),
+                as_of,
+                &root,
+                &mut on_progress,
+            );
         }
         Input::Live(db) => db,
     };
@@ -290,8 +311,59 @@ pub fn run(
     run_live(archive, db, &key, &folder, &root, &mut on_progress)
 }
 
+/// Save everything in an iPhone backup to the archive, like [`run`].
+///
+/// The backup's Messages database is decrypted into a private folder first, and
+/// always deleted again: unlike a Mac's messages, a retry can read it again.
+pub fn run_iphone(
+    archive: &mut Archive,
+    backup: &Unlocked,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Report, IngestError> {
+    let key = format!("iphone:{}", backup.info().device_id);
+    let folder = snapshot_folder("ingest", archive.folder(), &key)?;
+    run_backup(archive, backup, &folder, &mut on_progress)
+}
+
+fn run_backup(
+    archive: &mut Archive,
+    backup: &Unlocked,
+    folder: &Path,
+    on_progress: &mut impl FnMut(Progress),
+) -> Result<Report, IngestError> {
+    let info = backup.info();
+    let contents = backup.open(folder, |done, total| {
+        on_progress(Progress {
+            stage: Stage::Snapshot,
+            done,
+            total,
+        });
+    })?;
+    let excluded_from_backups = contents.excluded_from_backups;
+    let result = save(
+        archive,
+        contents.database(),
+        Device::IPhone(&info.device_id),
+        info.made_at_ms,
+        &Root::Backup(&contents),
+        on_progress,
+    );
+    let leftover = contents.remove();
+    match result {
+        Ok(mut report) => {
+            report.snapshot_backed_up = !excluded_from_backups;
+            report.leftover_snapshot = leftover;
+            Ok(report)
+        }
+        Err(err) => Err(err.after_snapshot(leftover, excluded_from_backups)),
+    }
+}
+
 /// Where to look for the files of a Mac's attachments.
-pub(crate) fn attachment_folder(given: Option<&str>, mac: &Mac) -> Result<Root, IngestError> {
+pub(crate) fn attachment_folder(
+    given: Option<&str>,
+    mac: &Mac,
+) -> Result<Root<'static>, IngestError> {
     match (given, mac) {
         (Some(root), _) if !Path::new(root).join("Attachments").is_dir() => {
             Err(IngestError::NoAttachments(root.into()))
@@ -342,7 +414,7 @@ fn run_live(
     let result = save(
         archive,
         &made.path,
-        key,
+        Device::Mac(key),
         made.taken_at_ms,
         root,
         on_progress,
@@ -362,9 +434,9 @@ fn run_live(
         Err(err @ IngestError::Files(_)) => {
             remove_older_snapshots(folder, &made.path);
             let deleted = fs::remove_file(&made.path).is_ok();
-            Err(err.after_snapshot(&made, deleted))
+            Err(err.after_snapshot((!deleted).then_some(made.path), made.excluded_from_backups))
         }
-        Err(err) => Err(err.after_snapshot(&made, false)),
+        Err(err) => Err(err.after_snapshot(Some(made.path), made.excluded_from_backups)),
     }
 }
 
@@ -385,11 +457,28 @@ pub(crate) fn remove_older_snapshots(folder: &Path, newest: &Path) {
     }
 }
 
+/// The device a database is from, with what tells it from others of its kind.
+#[derive(Clone, Copy)]
+pub(crate) enum Device<'a> {
+    Mac(&'a str),
+    IPhone(&'a str),
+}
+
+impl<'a> Device<'a> {
+    /// `kind` and `source_key` in the `source` table.
+    fn row(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Mac(key) => ("mac", key),
+            Self::IPhone(key) => ("iphone_backup", key),
+        }
+    }
+}
+
 /// Read a snapshot into the archive.
 fn save(
     archive: &mut Archive,
     snapshot: &Path,
-    key: &str,
+    device: Device,
     as_of_ms: i64,
     root: &Root,
     on_progress: &mut impl FnMut(Progress),
@@ -407,12 +496,12 @@ fn save(
         [now_ms()],
     )?;
     db.execute(
-        "INSERT OR IGNORE INTO source (kind, source_key) VALUES ('mac', ?1)",
-        [key],
+        "INSERT OR IGNORE INTO source (kind, source_key) VALUES (?1, ?2)",
+        device.row(),
     )?;
     let source_id: i64 = db.query_row(
-        "SELECT source_id FROM source WHERE kind = 'mac' AND source_key = ?1",
-        [key],
+        "SELECT source_id FROM source WHERE kind = ?1 AND source_key = ?2",
+        device.row(),
         |r| r.get(0),
     )?;
     db.execute(
