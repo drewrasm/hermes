@@ -18,6 +18,15 @@ impl World {
         reader.unsaved_files().unwrap()
     }
 
+    /// Add the data behind a link preview.
+    fn link_data(&self) {
+        self.attachment("ATT-DATA", "preview");
+        self.apple(
+            "UPDATE attachment SET transfer_name = 'A1.pluginPayloadAttachment'
+             WHERE guid = 'ATT-DATA'",
+        );
+    }
+
     /// Runs in a test are so close together that their times can be the same.
     fn spread_out(&self) {
         self.archive
@@ -102,8 +111,7 @@ fn a_run_counts_what_it_added() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     world.photo_message();
     world.file("x/p.heic", "a photo");
-    // Data behind a link preview.
-    world.attachment("ATT-DATA", "preview");
+    world.link_data();
     world.file("preview", "12345");
     world.read(2000);
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -127,7 +135,7 @@ fn a_run_counts_what_it_added() {
 fn files_we_do_not_have_are_listed_once() {
     let mut world = World::new();
     world.photo_message();
-    world.attachment("ATT-DATA", "preview");
+    world.link_data();
     world.read(1000);
     world.other_device();
     world.try_read("name:b", 1000).unwrap();
@@ -157,6 +165,103 @@ fn files_we_do_not_have_are_listed_once() {
     world.try_read("name:b", 2000).unwrap();
     assert!(world.unsaved().iter().all(|file| file.is_background));
     assert_eq!(world.health().status(), Status::NoKnownProblem);
+}
+
+/// Such as a document in a message whose bubbles we don't know.
+#[test]
+fn a_file_without_a_type_or_bubble_is_not_background() {
+    let mut world = World::new();
+    world.message("a", 1, 10, "the contract");
+    world.attachment("ATT", "contract.pages");
+    world.apple(
+        "UPDATE attachment SET transfer_name = 'contract.pages';
+         INSERT INTO message_attachment_join VALUES (1, 1);",
+    );
+    world.read(1000);
+    assert!(!world.unsaved()[0].is_background);
+    assert_eq!(world.health().status(), Status::FilesMissing);
+}
+
+#[test]
+fn a_message_without_a_date_gives_none() {
+    let mut world = World::new();
+    world.photo_message();
+    world.apple("UPDATE message SET date = 0");
+    world.read(1000);
+    assert_eq!(world.unsaved()[0].sent_at_ms, None);
+    // A later message with it does have one.
+    world.message("again", 1, 70, "");
+    world.apple("INSERT INTO message_attachment_join SELECT max(ROWID), 1 FROM message");
+    world.read(2000);
+    assert_eq!(world.unsaved()[0].sent_at_ms, Some(ms(70)));
+}
+
+/// The messages are saved first, so a run can end before its files are copied.
+#[test]
+fn a_save_that_stopped_at_the_files_is_not_finished() {
+    let mut world = World::new();
+    world.photo_message();
+    world.read(1000);
+    world
+        .archive
+        .db
+        .execute(
+            "UPDATE attachment SET missing_detail = ?1",
+            [NOT_COPIED_YET],
+        )
+        .unwrap();
+    let health = world.health();
+    assert_eq!(
+        health.devices[0].last_outcome,
+        Some(Outcome::FilesUnfinished)
+    );
+    assert_eq!(saves(&health)[0].outcome, Outcome::FilesUnfinished);
+    assert_eq!(health.unsaved_files[0].problem, FileProblem::NotCopiedYet);
+    assert_eq!(health.status(), Status::FilesMissing);
+
+    world.read(2000);
+    let health = world.health();
+    assert_eq!(health.devices[0].last_outcome, Some(Outcome::Saved));
+    assert_eq!(health.unsaved_files[0].problem, FileProblem::Missing);
+}
+
+#[test]
+fn an_interrupted_save_has_the_time_it_started() {
+    let mut world = World::new();
+    world.read(1000);
+    world
+        .archive
+        .db
+        .execute_batch("UPDATE ingest_run SET status = 'running', started_at_ms = 5")
+        .unwrap();
+    world.read(2000);
+    assert_eq!(world.health().activity[1].at_ms, 5);
+}
+
+#[test]
+fn files_a_check_did_not_look_at_are_not_a_problem() {
+    let mut world = World::new();
+    world.photo_message();
+    world.file("x/p.heic", "a photo");
+    world.read(1000);
+    world.root = crate::ingest::files::Root::Unknown;
+    world.verify(1000);
+    let health = world.health();
+    let check = health.devices[0].last_check.unwrap();
+    assert_eq!((check.files_unchecked, check.files_unsure), (1, 0));
+    assert_eq!(health.status(), Status::NoKnownProblem);
+}
+
+#[test]
+fn a_check_that_cannot_be_saved_still_counts() {
+    let mut world = World::new();
+    world.message("a", 1, 10, "hi");
+    world.read(1000);
+    let db = &world.archive.db;
+    db.execute_batch("DROP TABLE verify_check").unwrap();
+    let report = world.verify(1000);
+    assert!(report.not_recorded);
+    assert_eq!(report.verdict(), Verdict::Verified);
 }
 
 #[test]
@@ -319,7 +424,7 @@ fn damage_is_judged_by_the_newest_check_of_any_device() {
             .db
             .execute(
                 "INSERT INTO verify_check VALUES
-                     (NULL, ?1, 1, ?2, 'not_verified', 1, 1, 0, ?4, ?3, 0, 0, 0)",
+                     (NULL, ?1, 1, ?2, 'not_verified', 1, 1, 0, ?4, ?3, 0, 0, 0, 0)",
                 params![source, at, damaged, wrong],
             )
             .unwrap();
@@ -374,9 +479,21 @@ fn large_archive() {
     for n in 0..200_000 {
         world.message(&n.to_string(), 1 + n % 3, n, "hello there");
     }
-    world.apple("COMMIT");
+    world.apple(
+        "INSERT INTO attachment (guid, filename, mime_type)
+             SELECT 'ATT-' || ROWID, '~/Library/Messages/Attachments/none', 'image/png'
+             FROM message WHERE ROWID % 10 = 0;
+         INSERT INTO message_attachment_join SELECT substr(guid, 5), ROWID FROM attachment;
+         COMMIT;",
+    );
     world.read(1000);
     let started = Instant::now();
     world.health();
-    println!("200,000 messages: {:?}", started.elapsed());
+    println!(
+        "200,000 messages, 20,000 missing files: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    assert_eq!(world.unsaved().len(), 20_000);
+    println!("listing the files: {:?}", started.elapsed());
 }

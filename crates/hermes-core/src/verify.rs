@@ -27,13 +27,16 @@ use crate::{
     archive::Archive,
     ingest::{
         self, IngestError, Input, Mac, Progress, Stage,
-        files::Root,
+        files::{NO_FOLDER, Root},
         parse::Content,
         shape::{self, RawRow},
         store::{self, Rank},
     },
     source,
 };
+
+/// Why we didn't look for the file of an attachment that doesn't parse.
+const UNKNOWN_FORMAT: &str = "unknown format";
 
 /// Rows between progress reports.
 const PROGRESS_EVERY: u64 = 250;
@@ -327,13 +330,18 @@ fn record(db: &Connection, source_id: i64, as_of_ms: i64, report: &Report) -> ru
     let sum = |of: fn(&Counts) -> u64| report.tables().into_iter().map(of).sum::<u64>() as i64;
     let total = |reasons: &BTreeMap<String, u64>| reasons.values().sum::<u64>();
     let files = &report.files;
+    let unchecked: u64 = [NO_FOLDER, UNKNOWN_FORMAT]
+        .into_iter()
+        .filter_map(|why| files.unreadable.get(why))
+        .sum();
     let query_only: bool = db.pragma_query_value(None, "query_only", |r| r.get(0))?;
     db.pragma_update(None, "query_only", false)?;
     let saved = db.execute(
         "INSERT INTO verify_check (source_id, source_as_of_ms, finished_at_ms, verdict,
                                    messages_seen, files_seen, not_saved_yet, rows_wrong,
-                                   files_damaged, files_repaired, files_unsure, files_missing)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                   files_damaged, files_repaired, files_unsure, files_missing,
+                                   files_unchecked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             source_id,
             as_of_ms,
@@ -345,8 +353,9 @@ fn record(db: &Connection, source_id: i64, as_of_ms: i64, report: &Report) -> ru
             sum(|c| c.missing + c.wrong + c.no_guid),
             total(&files.damaged) as i64,
             files.repaired as i64,
-            (total(&files.unreadable) + files.different) as i64,
+            (total(&files.unreadable) - unchecked + files.different) as i64,
             total(&files.missing) as i64,
+            unchecked as i64,
         ],
     );
     db.pragma_update(None, "query_only", query_only)?;

@@ -5,17 +5,17 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::Path,
 };
 
-use imessage_database::rusqlite::{self, Connection, OptionalExtension};
+use imessage_database::rusqlite::{self, Connection, OptionalExtension, params};
 
 use super::{FileKind, Reader, conversations};
 use crate::{
     archive::{self, ArchiveError},
-    ingest::{self, Mac},
+    ingest::{self, Mac, files::NOT_COPIED_YET},
     verify::Verdict,
 };
 
@@ -25,13 +25,11 @@ const RECENT: usize = 20;
 /// Apple's zero, which stands for "no date".
 const NO_DATE_MS: i64 = 978_307_200_000;
 
-/// Whether an attachment is data that Messages doesn't show as a file, such as
-/// what a link preview is made of. It is hidden, or has neither a type nor a
-/// bubble (#28).
+/// Whether an attachment is data that Messages doesn't show as a file. Only what
+/// we are sure of: hidden ones, and the data behind link previews and apps, which
+/// has no type and a name of its own (#28).
 const IS_BACKGROUND: &str = "(a.is_hidden OR (
-    a.mime_type IS NULL AND a.is_sticker = 0 AND NOT EXISTS (
-        SELECT 1 FROM message_attachment b
-        WHERE b.attachment_id = a.attachment_id AND b.part_index IS NOT NULL)))";
+    a.mime_type IS NULL AND coalesce(a.transfer_name, '') LIKE '%.pluginPayloadAttachment'))";
 
 /// Facts about an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +84,9 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Saved,
+    /// The messages were saved, but not every file was looked at: it is still
+    /// copying, or was interrupted.
+    FilesUnfinished,
     /// The messages were saved, but copying files stopped. The reason can name
     /// a folder.
     FilesFailed(String),
@@ -125,13 +126,16 @@ pub struct Check {
     pub files_repaired: u64,
     /// Files on the device that could not be read, or differ from our copy.
     pub files_unsure: u64,
+    /// Files we didn't look at: nobody said where they are, or we don't
+    /// understand Apple's record of them.
+    pub files_unchecked: u64,
     /// Files that were neither on the device nor in the archive.
     pub files_missing: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activity {
-    /// When it finished or, if it hasn't, started.
+    /// When it finished or, if it didn't, started.
     pub at_ms: i64,
     /// The [`Device::id`].
     pub device: i64,
@@ -161,9 +165,10 @@ impl Space {
 /// Why we don't have a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileProblem {
-    /// It wasn't on the device, or the save that should copy it hasn't finished.
-    /// We can't tell if it is in iCloud (#28).
+    /// It wasn't on the device. We can't tell if it is in iCloud (#28).
     Missing,
+    /// We haven't looked for it: a save is still going, or stopped early.
+    NotCopiedYet,
     /// It was there, but reading it failed.
     Unreadable,
     /// We don't understand Apple's record of it, so we didn't look.
@@ -174,7 +179,7 @@ pub enum FileProblem {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnsavedFiles {
     /// Data that Messages doesn't show as a file, such as that behind a link
-    /// preview. Nobody would miss it.
+    /// preview.
     pub is_background: bool,
     pub kind: FileKind,
     pub problem: FileProblem,
@@ -368,9 +373,10 @@ fn devices(db: &Connection) -> rusqlite::Result<Vec<Device>> {
         ranges.insert(row.get(0)?, (ever, dates(row.get(3)?, row.get(4)?)));
     }
 
+    let unfinished = unfinished(db)?;
     let mut last_run = db.prepare(
-        "SELECT status, error FROM ingest_run WHERE source_id = ?1 AND status != 'running'
-         ORDER BY run_id DESC LIMIT 1",
+        "SELECT run_id, status, error FROM ingest_run
+         WHERE source_id = ?1 AND status != 'running' ORDER BY run_id DESC LIMIT 1",
     )?;
     let mut last_check = db.prepare(&format!(
         "SELECT {CHECK} FROM verify_check WHERE source_id = ?1 ORDER BY check_id DESC LIMIT 1"
@@ -394,7 +400,13 @@ fn devices(db: &Connection) -> rusqlite::Result<Vec<Device>> {
             last_saved_at_ms: row.get(3)?,
             as_of_ms: row.get(4)?,
             last_outcome: last_run
-                .query_row([id], |r| outcome(r.get(0)?, r.get(1)?))
+                .query_row([id], |r| {
+                    Ok(outcome(
+                        r.get(1)?,
+                        r.get(2)?,
+                        unfinished.contains(&r.get(0)?),
+                    ))
+                })
                 .optional()?,
             dates,
             dates_on_device,
@@ -436,18 +448,36 @@ fn names(keys: &[(String, String)]) -> Vec<String> {
     names
 }
 
-fn outcome(status: String, error: Option<String>) -> rusqlite::Result<Outcome> {
-    Ok(match (status.as_str(), error) {
+/// The last run of each device that saved its messages, if it hasn't looked at
+/// every file yet. Runs look at all of a device's files, so older ones no longer
+/// matter.
+fn unfinished(db: &Connection) -> rusqlite::Result<HashSet<i64>> {
+    db.prepare(
+        "SELECT max(r.run_id) FROM ingest_run r
+         WHERE r.status = 'complete' AND r.source_id IN (
+             SELECT s.source_id
+             FROM attachment a JOIN attachment_source s ON s.attachment_guid = a.guid
+             WHERE a.copy_status = 'missing' AND a.missing_detail = ?1
+               AND s.source_state != 'gone')
+         GROUP BY r.source_id",
+    )?
+    .query_map([NOT_COPIED_YET], |r| r.get(0))?
+    .collect()
+}
+
+fn outcome(status: String, error: Option<String>, files_unfinished: bool) -> Outcome {
+    match (status.as_str(), error) {
         ("running", _) => Outcome::Unfinished,
+        ("complete", None) if files_unfinished => Outcome::FilesUnfinished,
         ("complete", None) => Outcome::Saved,
         ("complete", Some(error)) => Outcome::FilesFailed(error),
         (_, error) => Outcome::Failed(error.unwrap_or_else(|| "unknown reason".into())),
-    })
+    }
 }
 
 /// The columns that [`check`] reads.
 const CHECK: &str = "finished_at_ms, verdict, messages_seen, files_seen, not_saved_yet,
-    rows_wrong, files_damaged, files_repaired, files_unsure, files_missing";
+    rows_wrong, files_damaged, files_repaired, files_unsure, files_missing, files_unchecked";
 
 fn check(row: &rusqlite::Row<'_>, from: usize) -> rusqlite::Result<Check> {
     let count = |at: usize| row.get::<_, i64>(from + at).map(|n| n as u64);
@@ -462,15 +492,19 @@ fn check(row: &rusqlite::Row<'_>, from: usize) -> rusqlite::Result<Check> {
         files_repaired: count(7)?,
         files_unsure: count(8)?,
         files_missing: count(9)?,
+        files_unchecked: count(10)?,
     })
 }
 
 fn activity(db: &Connection) -> rusqlite::Result<Vec<Activity>> {
     let mut messages = new_messages(db)?;
     let mut files = new_files(db)?;
+    let unfinished = unfinished(db)?;
     let mut found = Vec::new();
     let mut statement = db.prepare(
-        "SELECT run_id, source_id, coalesce(finished_at_ms, started_at_ms), status, error
+        // The next run notices an interrupted one, and marks it finished only then.
+        "SELECT run_id, source_id, iif(error = 'interrupted', started_at_ms,
+                                       coalesce(finished_at_ms, started_at_ms)), status, error
          FROM ingest_run ORDER BY run_id DESC LIMIT ?1",
     )?;
     let mut rows = statement.query([RECENT as i64])?;
@@ -480,7 +514,7 @@ fn activity(db: &Connection) -> rusqlite::Result<Vec<Activity>> {
             at_ms: row.get(2)?,
             device: row.get(1)?,
             kind: ActivityKind::Save(Save {
-                outcome: outcome(row.get(3)?, row.get(4)?)?,
+                outcome: outcome(row.get(3)?, row.get(4)?, unfinished.contains(&run)),
                 new_messages: messages.remove(&run).unwrap_or_default(),
                 new_files: files.remove(&run).unwrap_or_default(),
             }),
@@ -576,7 +610,9 @@ fn unsaved_files(db: &Connection) -> rusqlite::Result<Vec<(Row, UnsavedFile)>> {
     ))?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
+        let detail: Option<String> = row.get(6)?;
         let problem = match row.get::<_, String>(5)?.as_str() {
+            "missing" if detail.as_deref() == Some(NOT_COPIED_YET) => FileProblem::NotCopiedYet,
             "missing" => FileProblem::Missing,
             _ => FileProblem::Unreadable,
         };
@@ -584,7 +620,7 @@ fn unsaved_files(db: &Connection) -> rusqlite::Result<Vec<(Row, UnsavedFile)>> {
             name: row.get(3)?,
             kind: kind(row, 1)?,
             is_background: row.get(7)?,
-            ..unsaved(problem, row.get(6)?)
+            ..unsaved(problem, detail)
         };
         found.push((Row::Item(row.get(0)?), file));
     }
@@ -625,24 +661,24 @@ fn place(db: &Connection, row: &Row) -> rusqlite::Result<Option<Sent>> {
                 "WITH same AS (SELECT attachment_id FROM attachment a
                                WHERE coalesce(a.same_as, a.attachment_id) = ?1),
                       sent AS (
-                          SELECT m.sent_at_ms AS at, m.message_id AS message, m.chat_id AS chat_id
+                          SELECT nullif(m.sent_at_ms, ?2) AS at, m.message_id AS message, m.chat_id AS chat_id
                           FROM same JOIN message_attachment USING (attachment_id)
                                     JOIN message m USING (message_id)
                           UNION ALL
-                          SELECT r.reacted_at_ms, NULL, r.chat_id
+                          SELECT nullif(r.reacted_at_ms, ?2), NULL, r.chat_id
                           FROM same JOIN reaction r USING (attachment_id))
                  SELECT at, message, conversation_id FROM sent LEFT JOIN chat USING (chat_id)
-                 ORDER BY at, message LIMIT 1",
+                 ORDER BY at NULLS LAST, message LIMIT 1",
             )?
-            .query_row([item], read),
+            .query_row(params![item, NO_DATE_MS], read),
         Row::Raw(guid) => db
             .prepare_cached(
-                "SELECT m.sent_at_ms, m.message_id, c.conversation_id
+                "SELECT nullif(m.sent_at_ms, ?2), m.message_id, c.conversation_id
                  FROM message_attachment_raw l JOIN message m ON m.guid = l.message_guid
                                                LEFT JOIN chat c USING (chat_id)
-                 WHERE l.attachment_guid = ?1 ORDER BY 1, 2 LIMIT 1",
+                 WHERE l.attachment_guid = ?1 ORDER BY 1 NULLS LAST, 2 LIMIT 1",
             )?
-            .query_row([guid], read),
+            .query_row(params![guid, NO_DATE_MS], read),
     }
     .optional()
 }

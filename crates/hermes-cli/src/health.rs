@@ -25,7 +25,7 @@ pub(super) fn show(folder: &Path, files: bool) -> ExitCode {
         Ok(if files {
             let files = reader.unsaved_files()?;
             if files.is_empty() {
-                eprintln!("Every file Hermes knows of is in the archive.");
+                eprintln!("No file is known to be missing from the archive.");
             }
             files.iter().try_for_each(|file| print_file(&mut out, file))
         } else {
@@ -47,7 +47,7 @@ fn print(out: &mut impl Write, health: &Health) -> io::Result<()> {
         "{}",
         match health.status() {
             Status::NothingSaved => "Nothing is saved yet.",
-            Status::LastSaveFailed => "The last save didn't finish properly.",
+            Status::LastSaveFailed => "The last save of a device failed.",
             Status::CheckFoundProblem => "The last check found a problem.",
             Status::FilesMissing => "Some files are not in the archive.",
             Status::NotAllShown => "Some of what is saved can't be shown yet.",
@@ -132,6 +132,10 @@ fn print(out: &mut impl Write, health: &Health) -> io::Result<()> {
                 let added = describe_added(save.new_messages, &save.new_files);
                 match &save.outcome {
                     Outcome::Saved => writeln!(out, "saved {added}")?,
+                    Outcome::FilesUnfinished => writeln!(
+                        out,
+                        "saved {added}, files not finished (still going, or interrupted)"
+                    )?,
                     Outcome::FilesFailed(why) => writeln!(
                         out,
                         "saved {added}, then copying files failed: {}",
@@ -179,6 +183,7 @@ fn describe_check(check: &Check) -> String {
         (check.files_damaged, "damaged files in the archive"),
         (check.files_unsure, "files unreadable or different on it"),
         (check.not_saved_yet, "new or changed since the last save"),
+        (check.files_unchecked, "files not checked"),
         (check.files_missing, "files in neither place"),
         (check.files_repaired, "files repaired"),
     ]
@@ -201,6 +206,7 @@ fn describe_check(check: &Check) -> String {
 fn describe_problem(problem: FileProblem) -> &'static str {
     match problem {
         FileProblem::Missing => "not found on the device",
+        FileProblem::NotCopiedYet => "waiting for a save to finish",
         FileProblem::Unreadable => "could not be read",
         FileProblem::Unknown => "not understood",
     }

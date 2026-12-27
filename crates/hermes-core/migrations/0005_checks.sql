@@ -19,5 +19,8 @@ CREATE TABLE verify_check (
     files_repaired  INTEGER NOT NULL,
     -- Originals that we could not read, or that differ from our copy.
     files_unsure    INTEGER NOT NULL,
+    -- Not looked at: we weren't told where the files are, or don't understand
+    -- Apple's row.
+    files_unchecked INTEGER NOT NULL,
     files_missing   INTEGER NOT NULL    -- no file in the source, and none in the archive
 ) STRICT;

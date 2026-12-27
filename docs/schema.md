@@ -297,7 +297,8 @@ that stops with an error saves nothing. If the row can't be written, verify warn
 stands.
 
 `files_damaged` is about every file in the archive, whichever source was compared, so only the newest check
-counts for it. The other counts are about that check's own source.
+counts for it. The other counts are about that check's own source. `files_unchecked` is for files it didn't look at, such as
+when nobody said where another Mac's files are, and is not a problem it found.
 
 ## Archive health
 
@@ -309,8 +310,11 @@ The read API works all of this out from what other tables already have, so inges
   one did. Only one run can be going at a time.
 - **Dates per device**: from `message_source`, once with and once without rows that are `gone`. A row that
   is `gone` is never called deleted: it may only have moved to iCloud.
-- **Background files**: attachments that are hidden, or have no MIME type and no bubble. They are mostly
-  what link previews are made of (#28), so they are counted apart and don't change the status.
+- **Background files**: attachments that are hidden, or have no MIME type and a name that ends in
+  `.pluginPayloadAttachment`, which is what link previews are made of (#28). They are counted apart and don't
+  change the status. Anything less certain counts as a file people would miss.
+- **Files not finished**: a run is `complete` once its messages are saved, before it copies files. While any
+  attachment still in the source is `not copied yet`, its last run is shown as not finished.
 
 ## Search
 
