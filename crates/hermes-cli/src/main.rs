@@ -65,7 +65,7 @@ enum Command {
     },
     /// Check that everything in Messages on this Mac is in a Hermes archive.
     ///
-    /// Never changes what is in the archive. Reads every attachment file, so it can take a
+    /// Changes nothing in the archive unless you pass --repair. Reads every attachment file, so it can take a
     /// while. Fails if anything on this Mac is missing from the archive or
     /// different.
     Verify {
@@ -74,6 +74,10 @@ enum Command {
         archive: PathBuf,
         #[command(flatten)]
         from: From,
+        /// Put back damaged or deleted files in the archive, if the original is
+        /// still on this Mac and is exactly what was saved
+        #[arg(long)]
+        repair: bool,
         /// Copy of the Messages folder to compare attachment files with, if the
         /// messages are from another Mac: the folder with Attachments in it
         #[arg(long)]
@@ -126,9 +130,12 @@ fn main() -> ExitCode {
         Command::Verify {
             archive,
             from,
+            repair,
             attachment_root,
         } => match from.resolve() {
-            Some((input, mac)) => run_verify(&archive, &input, &mac, attachment_root.as_deref()),
+            Some((input, mac)) => {
+                run_verify(&archive, &input, &mac, attachment_root.as_deref(), repair)
+            }
             None => no_home(),
         },
     }
@@ -285,7 +292,13 @@ fn warn_leftover(path: &Path) {
     );
 }
 
-fn run_verify(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&str>) -> ExitCode {
+fn run_verify(
+    folder: &Path,
+    input: &Input,
+    mac: &Mac,
+    attachment_root: Option<&str>,
+    repair: bool,
+) -> ExitCode {
     let archive = match Archive::open_to_read(folder) {
         Ok(archive) => archive,
         Err(err) => {
@@ -297,7 +310,7 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
 
     let show_progress = stderr().is_terminal();
     let mut last = None;
-    let result = verify::run(&archive, input, mac, attachment_root, |now| {
+    let result = verify::run(&archive, input, mac, attachment_root, repair, |now| {
         if show_progress {
             show(now, &mut last);
         }
@@ -307,7 +320,7 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
     }
     match result {
         Ok(report) => {
-            summarize_verify(&report);
+            summarize_verify(&report, repair);
             match report.verdict() {
                 Verdict::Verified | Verdict::FilesMissing => ExitCode::SUCCESS,
                 Verdict::NotVerified => ExitCode::FAILURE,
@@ -347,7 +360,7 @@ fn run_verify(folder: &Path, input: &Input, mac: &Mac, attachment_root: Option<&
 }
 
 /// Counts and column names only: this may end up in a bug report.
-fn summarize_verify(report: &verify::Report) {
+fn summarize_verify(report: &verify::Report, repair: bool) {
     for (name, counts) in [
         ("Messages and reactions", &report.messages),
         ("Chats", &report.chats),
@@ -398,8 +411,18 @@ fn summarize_verify(report: &verify::Report) {
             if report.is_unexplained() {
                 println!("If it still says missing or wrong, that is a bug in Hermes.");
             }
-            if !report.files.damaged.is_empty() || report.files.different > 0 {
-                println!("Ingest does not fix damaged files, or originals that differ.");
+            if !report.files.damaged.is_empty() {
+                println!(
+                    "{}",
+                    if repair {
+                        "Some damaged files could not be put back: that needs the same original on this Mac."
+                    } else {
+                        "Ingest does not fix damaged files. Try `hermes verify --repair`."
+                    }
+                );
+            }
+            if report.files.different > 0 {
+                println!("Hermes keeps its own copy where the original differs.");
             }
         }
     }
@@ -409,6 +432,12 @@ fn summarize_files(files: &verify::FileCounts) {
     println!("Files in the archive checked: {}", files.archived);
     for (why, count) in &files.damaged {
         println!("  DAMAGED, {why}: {count}");
+    }
+    if files.repaired > 0 {
+        println!("  repaired: {}", files.repaired);
+    }
+    for (why, count) in &files.not_repaired {
+        println!("  repair failed, {why}: {count}");
     }
     println!(
         "Originals on this Mac that match the archive: {}",

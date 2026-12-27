@@ -2,6 +2,7 @@
 //! with ours.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -13,7 +14,7 @@ use crate::{
     archive,
     ingest::{
         IngestError, Progress, Stage,
-        files::{self, Outcome, Root},
+        files::{self, CopyError, Outcome, Root},
     },
 };
 
@@ -26,11 +27,28 @@ struct Original {
     superseded: bool,
 }
 
+/// A file in the archive that isn't as we saved it.
+struct Damaged {
+    path: PathBuf,
+    size: u64,
+    why: Damage,
+    /// Why we could not put it back, if we tried.
+    not_repaired: Option<String>,
+}
+
+enum Damage {
+    /// It is gone, or has other contents. A new copy loses nothing.
+    Certain(&'static str),
+    /// It may well be intact, so it must not be replaced.
+    Unsure(String),
+}
+
 pub(super) fn check(
     db: &Connection,
     folder: &Path,
     root: &Root,
     wanted: &[Wanted],
+    repair: bool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<FileCounts, IngestError> {
     let mut counts = FileCounts::default();
@@ -97,11 +115,18 @@ pub(super) fn check(
         progress(0);
     }
 
+    let mut damaged: HashMap<String, Damaged> = HashMap::new();
     for (sha256, extension, size) in blobs {
         counts.archived += 1;
         let path = archive::blob_path(folder, &sha256, extension.as_deref());
         if let Err(why) = check_blob(&path, &sha256, size) {
-            *counts.damaged.entry(why).or_default() += 1;
+            let damage = Damaged {
+                path,
+                size,
+                why,
+                not_repaired: None,
+            };
+            damaged.insert(sha256, damage);
         }
         progress(size);
     }
@@ -116,7 +141,16 @@ pub(super) fn check(
         match ours {
             None => counts.not_copied += 1,
             Some((sha256, saved)) => match files::hash(&path) {
-                Ok((found, _)) if found == sha256 => counts.matching += 1,
+                Ok((found, _)) if found == sha256 => {
+                    counts.matching += 1;
+                    if repair
+                        && let Some(damage) = damaged.get_mut(&sha256)
+                        && put_back(folder, &path, &sha256, damage)
+                    {
+                        damaged.remove(&sha256);
+                        counts.repaired += 1;
+                    }
+                }
                 Ok(_) if superseded => counts.superseded += 1,
                 Ok((_, now)) if now > saved => counts.grown += 1,
                 Ok(_) => counts.different += 1,
@@ -129,31 +163,70 @@ pub(super) fn check(
         }
         progress(size);
     }
+    for damage in damaged.into_values() {
+        let why = match damage.why {
+            Damage::Certain(why) => why.to_owned(),
+            Damage::Unsure(why) => why,
+        };
+        *counts.damaged.entry(why).or_default() += 1;
+        if let Some(why) = damage.not_repaired {
+            *counts.not_repaired.entry(why).or_default() += 1;
+        }
+    }
     Ok(counts)
 }
 
+/// Replace a damaged file with its original. False if it is still damaged.
+fn put_back(folder: &Path, original: &Path, sha256: &str, damage: &mut Damaged) -> bool {
+    if let Damage::Unsure(_) = damage.why {
+        damage.not_repaired = Some("it may not be damaged".into());
+        return false;
+    }
+    match files::restore(folder, original, &damage.path, sha256) {
+        Ok(true) => match check_blob(&damage.path, sha256, damage.size) {
+            Ok(()) => return true,
+            Err(why) => damage.why = why,
+        },
+        Ok(false) => damage.not_repaired = Some("the original changed just now".into()),
+        Err(err) => damage.not_repaired = Some(reason(&err)),
+    }
+    false
+}
+
+/// Why a copy failed, without the file's name.
+fn reason(err: &CopyError) -> String {
+    match err {
+        CopyError::Source(err) | CopyError::Archive(IngestError::Io(_, err)) => {
+            err.kind().to_string()
+        }
+        CopyError::Archive(IngestError::NotEnoughSpace { .. }) => "not enough disk space".into(),
+        CopyError::Archive(_) => "trouble with the archive".into(),
+    }
+}
+
 /// Whether a file in the archive is what we saved, or what is wrong with it.
-fn check_blob(path: &Path, sha256: &str, size: u64) -> Result<(), String> {
+fn check_blob(path: &Path, sha256: &str, size: u64) -> Result<(), Damage> {
     let failed = |err: io::Error| match err.kind() {
-        io::ErrorKind::NotFound => "not there".to_owned(),
-        kind => kind.to_string(),
+        io::ErrorKind::NotFound => Damage::Certain("not there"),
+        kind => Damage::Unsure(kind.to_string()),
     };
     // Ingest never makes links. One could lead to the original, or anywhere
     // else outside the archive.
     for folder in path.ancestors().skip(1).take(2) {
         if fs::symlink_metadata(folder).map_err(failed)?.is_symlink() {
-            return Err("in a linked folder".into());
+            return Err(Damage::Certain("in a linked folder"));
         }
     }
     let found = fs::symlink_metadata(path).map_err(failed)?;
     if !found.is_file() {
-        return Err("not a file".into());
+        return Err(Damage::Certain("not a file"));
     }
-    if found.len() != size {
-        return Err("wrong size".into());
+    let (contents, _) = files::hash(path).map_err(failed)?;
+    match (contents == sha256, found.len() == size) {
+        (true, true) => Ok(()),
+        (false, false) => Err(Damage::Certain("wrong size")),
+        (false, true) => Err(Damage::Certain("wrong contents")),
+        // The database is wrong, not the file.
+        (true, false) => Err(Damage::Unsure("wrong size on record".into())),
     }
-    if files::hash(path).map_err(failed)?.0 != sha256 {
-        return Err("wrong contents".into());
-    }
-    Ok(())
 }

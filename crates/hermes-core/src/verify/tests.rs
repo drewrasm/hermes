@@ -6,6 +6,10 @@ use crate::ingest::tests::{PHOTO_AND_LINK, TEXT_ONLY, World, bytes, date, edit_s
 impl World {
     /// Compare the fake `chat.db` as it is now with the archive.
     pub(crate) fn verify(&self, as_of: i64) -> Report {
+        self.check(as_of, false)
+    }
+
+    fn check(&self, as_of: i64, repair: bool) -> Report {
         let path = self.dir.path().join("apple.db");
         check(
             &self.archive,
@@ -13,6 +17,7 @@ impl World {
             "name:a",
             as_of,
             &self.root,
+            repair,
             &mut |_| {},
         )
         .unwrap()
@@ -434,6 +439,7 @@ fn a_live_run_never_leaves_its_snapshot() {
         "name:a",
         &folder,
         &world.root,
+        false,
         &mut |_| {},
     )
     .unwrap();
@@ -449,6 +455,7 @@ fn a_live_run_never_leaves_its_snapshot() {
             "name:a",
             &folder,
             &world.root,
+            false,
             &mut |_| {}
         )
         .is_err()
@@ -463,7 +470,7 @@ fn an_archive_of_another_mac_says_nothing_about_this_one() {
     let input = Input::Snapshot(world.dir.path().join("apple.db"));
     let mac = Mac::Named("b".into());
     assert!(matches!(
-        run(&world.archive, &input, &mac, None, |_| {}),
+        run(&world.archive, &input, &mac, None, false, |_| {}),
         Err(IngestError::NeverIngested)
     ));
 }
@@ -570,6 +577,115 @@ fn files_we_cannot_check_do_not_pass() {
 }
 
 #[test]
+fn repair_puts_back_only_what_it_can_prove() {
+    use std::os::unix::fs::symlink;
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    let original = world.file("a.png", "hello");
+    // The same file twice is one repair.
+    world.attachment("TWIN", "b.png");
+    world.file("b.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::write(&elsewhere, "not ours").unwrap();
+    let break_it: [&dyn Fn(); 4] = [
+        &|| fs::write(&blob, "HELLO").unwrap(),
+        &|| fs::remove_file(&blob).unwrap(),
+        &|| fs::remove_dir_all(blob.parent().unwrap()).unwrap(),
+        &|| {
+            fs::remove_file(&blob).unwrap();
+            symlink(&elsewhere, &blob).unwrap();
+        },
+    ];
+    for damage in break_it {
+        damage();
+        // Not unless asked.
+        assert_eq!(world.verify(1000).verdict(), Verdict::NotVerified);
+        let report = world.check(1000, true);
+        assert_eq!(report.verdict(), Verdict::Verified, "{:?}", report.files);
+        assert_eq!(report.files.repaired, 1);
+        assert_eq!(world.blobs_and_leftovers(), std::slice::from_ref(&blob));
+        assert!(!blob.is_symlink());
+        assert_eq!(fs::read(&blob).unwrap(), b"hello");
+        assert_eq!(world.check(1000, true).files.repaired, 0);
+    }
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"not ours");
+
+    // An original that isn't what we saved is no use, and neither is none.
+    world.file("b.png", "HELP!");
+    fs::remove_file(&original).unwrap();
+    fs::write(&blob, "HELLO").unwrap();
+    let report = world.check(1000, true);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!((report.files.repaired, report.files.different), (0, 1));
+    assert_eq!(reasons(&report.files.damaged), ["wrong contents"]);
+    assert_eq!(fs::read(&blob).unwrap(), b"HELLO");
+}
+
+/// A good copy stays, even if the original has changed.
+#[test]
+fn repair_does_not_touch_good_copies() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    for now in ["HELLO", "hello and more"] {
+        world.file("a.png", now);
+        let report = world.check(1000, true);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!(report.files.repaired, 0);
+        assert_eq!(fs::read(&blob).unwrap(), b"hello");
+    }
+}
+
+#[test]
+fn a_repair_that_fails_is_reported() {
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    // Two attachments, but one file.
+    world.attachment("TWIN", "b.png");
+    world.file("b.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let folder = blob.parent().unwrap();
+    // A link in place of the folder could lead anywhere.
+    let outside = world.dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    std::os::unix::fs::symlink(&outside, folder).unwrap();
+    let report = world.check(1000, true);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!(reasons(&report.files.damaged), ["in a linked folder"]);
+    assert_eq!(
+        report.files.not_repaired,
+        BTreeMap::from([("not a directory".into(), 1)])
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+impl World {
+    /// Every file in the archive's `blobs` folder, however deep.
+    fn blobs_and_leftovers(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut folders = vec![self.archive.folder().join("blobs")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+}
+
+#[test]
 fn files_outside_the_archive_do_not_count() {
     let mut world = World::new();
     world.attachment("ATT", "a.png");
@@ -630,4 +746,37 @@ fn a_file_nothing_uses_may_be_gone() {
     let report = world.verify(1000);
     assert_eq!(report.verdict(), Verdict::Verified);
     assert_eq!(report.files.archived, 0);
+}
+
+/// The file may be fine, so replacing it could lose a good copy.
+#[test]
+fn repair_leaves_what_may_be_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut world = World::new();
+    world.attachment("ATT", "a.png");
+    world.file("a.png", "hello");
+    world.read(1000);
+    let blob = world.blobs().remove(0);
+    let mode = |mode| fs::set_permissions(&blob, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    let report = world.check(1000, true);
+    assert_eq!(report.verdict(), Verdict::NotVerified);
+    assert_eq!(reasons(&report.files.damaged), ["permission denied"]);
+    assert_eq!(
+        reasons(&report.files.not_repaired),
+        ["it may not be damaged"]
+    );
+    assert_eq!(fs::metadata(&blob).unwrap().permissions().mode() & 0o777, 0);
+    mode(0o600);
+    assert_eq!(world.check(1000, true).verdict(), Verdict::Verified);
+
+    // A new copy can't fix our record of its size, there or not.
+    world.break_archive("UPDATE file_blob SET size_bytes = 6");
+    for _ in 0..2 {
+        let report = world.check(1000, true);
+        assert_eq!(report.verdict(), Verdict::NotVerified);
+        assert_eq!(report.files.repaired, 0);
+        assert_eq!(reasons(&report.files.damaged), ["wrong size on record"]);
+        fs::remove_file(&blob).unwrap();
+    }
 }

@@ -221,6 +221,8 @@ checks this. In WAL mode the old pages also stay in the `-wal` file until a chec
   "safe to free up" while `v_attachment_problem` has rows (#28).
 - A `stored` file whose original has since grown is copied again: it was still downloading. An older snapshot never
   replaces one.
+- Ingest doesn't notice a stored file that was damaged or deleted later. `hermes verify` does, and `--repair` puts it back
+  if the original still has the same hash.
 - `message_attachment.part_index` says which bubble. Match on the file-transfer guid: the crate
   says Apple's join order isn't reliable.
 - Very old databases have no attachment guid. Those get
