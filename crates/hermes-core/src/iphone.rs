@@ -38,6 +38,11 @@ use crate::snapshot::{self, SnapshotError, Staging, available_space};
 const MESSAGES_DB: &str = "3d0d7e5fb2ce288813306e4d4636395e047a3d28";
 /// `HomeDomain-Library/SMS/sms.db-wal`: changes not yet in the database itself.
 const MESSAGES_WAL: &str = "cd47480f213dba9bc38ee792775d17e3f5a73a59";
+/// What errors call them.
+const DB_NAME: &str = "the Messages database";
+const WAL_NAME: &str = "the file with recent changes to Messages";
+/// Encryption adds up to this many bytes, so an empty file has this many.
+const PADDING: u64 = 16;
 
 /// A finished backup of one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +281,7 @@ impl Unlocked {
         contents.require_space(index_size)?;
         contents.copy(
             &self.index_entry(index_size)?,
+            "its index",
             &index_file,
             &index,
             &mut |_| {},
@@ -295,8 +301,19 @@ impl Unlocked {
             Err(err) => Err(BackupError::from(err)),
         };
         let messages = get(MESSAGES_DB)?.ok_or(BackupError::NoMessages)?;
-        let wal = get(MESSAGES_WAL)?.filter(|wal| wal.metadata.size > 0);
-        let total = messages.metadata.size + wal.as_ref().map_or(0, |wal| wal.metadata.size);
+        let wal = match get(MESSAGES_WAL)? {
+            Some(wal) if wal.metadata.size == 0 => {
+                contents.require_empty(&wal, WAL_NAME)?;
+                None
+            }
+            wal => wal,
+        };
+        // Not the sizes in the index: the database's can be wrong.
+        let total = contents.stored_size(&messages)?
+            + match &wal {
+                Some(wal) => contents.stored_size(wal)?,
+                None => 0,
+            };
         contents.require_space(total)?;
         let mut done = 0;
         let mut progress = |copied: u64| {
@@ -304,11 +321,35 @@ impl Unlocked {
             on_progress(done, total);
         };
         let path = &contents.workspace.path;
-        contents.copy(&messages, &contents.workspace.file, path, &mut progress)?;
+        let to = &contents.workspace.file;
+        let size = contents.copy(&messages, DB_NAME, to, path, &mut progress)?;
+        if size != messages.metadata.size {
+            let wrong = wrong_size(DB_NAME, size, messages.metadata.size);
+            // They may be from different moments, and SQLite skips changes that
+            // don't fit without saying so.
+            if wal.is_some() {
+                return Err(BackupError::Unreadable(format!(
+                    "{wrong}, so {WAL_NAME} may not belong to it"
+                )));
+            }
+            if !is_whole_database(path, size)
+                .map_err(|err| BackupError::Io(path.to_path_buf(), err))?
+            {
+                return Err(BackupError::Unreadable(wrong));
+            }
+        }
         match wal {
-            Some(wal) => contents.copy(&wal, &wal_file, &wal_path, &mut progress)?,
+            Some(wal) => {
+                let size = contents.copy(&wal, WAL_NAME, &wal_file, &wal_path, &mut progress)?;
+                if size != wal.metadata.size {
+                    let wrong = wrong_size(WAL_NAME, size, wal.metadata.size);
+                    return Err(BackupError::Unreadable(wrong));
+                }
+            }
             None => fs::remove_file(&wal_path).map_err(|err| BackupError::Io(wal_path, err))?,
         }
+        // Files are a little smaller once decrypted.
+        on_progress(total, total);
         snapshot::finish(contents.workspace.open()?)?;
         if contents.changed() {
             return Err(BackupError::Changed);
@@ -424,13 +465,18 @@ impl Contents {
     /// Read a file, decrypting it if needed. Fails at the end if it isn't as long
     /// as the index says: the wrong key can go unnoticed otherwise.
     pub fn reader(&self, entry: &BackupFileEntry) -> io::Result<Box<dyn Read + '_>> {
-        let size = entry.metadata.size;
-        if let Some(path) = self.plain_path(entry) {
-            let from = fs::File::open(path)?;
-            return Ok(Box::new(Exactly { from, left: size }));
-        }
-        if size == 0 {
+        let left = entry.metadata.size;
+        if left == 0 && self.backup.is_encrypted() {
             return Ok(Box::new(io::empty()));
+        }
+        let from = self.reader_of_any_size(entry)?;
+        Ok(Box::new(Exactly { from, left }))
+    }
+
+    /// The same, for a caller that checks the size itself.
+    fn reader_of_any_size(&self, entry: &BackupFileEntry) -> io::Result<Box<dyn Read + '_>> {
+        if let Some(path) = self.plain_path(entry) {
+            return Ok(Box::new(fs::File::open(path)?));
         }
         let from = self
             .backup
@@ -439,10 +485,36 @@ impl Contents {
                 LibraryError::Io(err) => err,
                 err => io::Error::new(io::ErrorKind::InvalidData, err),
             })?;
-        if entry.file_id.starts_with('.') {
-            return Ok(Box::new(from)); // The index, whose size we only know encrypted.
+        Ok(Box::new(from))
+    }
+
+    /// How much space a file takes in the backup, encrypted or not.
+    fn stored_size(&self, entry: &BackupFileEntry) -> Result<u64, BackupError> {
+        let path = self.backup.backup_path.join(entry.source());
+        match fs::metadata(&path) {
+            Ok(found) => Ok(found.len()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(BackupError::Denied),
+            Err(err) => Err(BackupError::Io(path, err)),
         }
-        Ok(Box::new(Exactly { from, left: size }))
+    }
+
+    /// Check a file that the index says is empty.
+    fn require_empty(&self, entry: &BackupFileEntry, name: &str) -> Result<(), BackupError> {
+        let size = match self.stored_size(entry) {
+            Err(BackupError::Io(_, err)) if err.kind() == io::ErrorKind::NotFound => 0,
+            size => size?,
+        };
+        let padding = if self.backup.is_encrypted() {
+            PADDING
+        } else {
+            0
+        };
+        if size > padding {
+            return Err(BackupError::Unreadable(format!(
+                "{name} takes up {size} bytes, but the backup says it is empty"
+            )));
+        }
+        Ok(())
     }
 
     fn require_space(&self, needed: u64) -> Result<(), BackupError> {
@@ -455,31 +527,62 @@ impl Contents {
         Ok(())
     }
 
+    /// Returns the size, for the caller to check. Errors call the file `name`.
     fn copy(
         &self,
         entry: &BackupFileEntry,
+        name: &str,
         mut to: &fs::File,
         to_path: &Path,
         on_progress: &mut impl FnMut(u64),
-    ) -> Result<(), BackupError> {
+    ) -> Result<u64, BackupError> {
         let unreadable = |err: io::Error| match err.kind() {
             io::ErrorKind::PermissionDenied => BackupError::Denied,
-            _ => BackupError::Unreadable(err.to_string()),
+            _ => BackupError::Unreadable(format!("{name}: {err}")),
         };
-        let mut from = self.reader(entry).map_err(unreadable)?;
+        let mut from = self.reader_of_any_size(entry).map_err(unreadable)?;
+        let mut size = 0;
         let mut buffer = vec![0; 1 << 20];
         loop {
             let read = match from.read(&mut buffer) {
-                Ok(0) => return Ok(()),
+                Ok(0) => return Ok(size),
                 Ok(read) => read,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(unreadable(err)),
             };
             to.write_all(&buffer[..read])
                 .map_err(|err| BackupError::Io(to_path.to_path_buf(), err))?;
+            size += read as u64;
             on_progress(read as u64);
         }
     }
+}
+
+fn wrong_size(name: &str, found: u64, recorded: u64) -> String {
+    format!("{name} is {found} bytes, but the backup says {recorded}")
+}
+
+/// Whether a database that is `size` bytes long is as long as its own header says.
+/// iOS can record another size in the index than that of the copy it made.
+fn is_whole_database(path: &Path, size: u64) -> io::Result<bool> {
+    // https://sqlite.org/fileformat.html#the_database_header
+    let mut header = [0; 100];
+    match fs::File::open(path)?.read_exact(&mut header) {
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        read => read?,
+    }
+    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65536,
+        size => u64::from(size),
+    };
+    let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    // Old versions of SQLite don't update the number of pages. It counts only if
+    // the last change to the database is also the last one that did.
+    let current = header[24..28] == header[92..96];
+    Ok(header.starts_with(b"SQLite format 3\0")
+        && current
+        && pages > 0
+        && u64::from(pages) * page_size == size)
 }
 
 /// Make an empty file only the user can read.
