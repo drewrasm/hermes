@@ -24,6 +24,8 @@ pub(crate) struct Fake {
     pub(crate) made_at: u64,
     /// ID, domain, path and contents.
     pub(crate) files: Vec<(String, &'static str, String, Vec<u8>)>,
+    /// Sizes to put in the index instead of the real ones, by ID.
+    recorded: Vec<(&'static str, usize)>,
 }
 
 fn dictionary(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
@@ -80,6 +82,7 @@ impl Fake {
             encrypted,
             made_at: 1_700_000_000,
             files: Vec::new(),
+            recorded: Vec::new(),
         }
     }
 
@@ -89,6 +92,14 @@ impl Fake {
         self.files.retain(|(id, ..)| id != MESSAGES_DB);
         self.files
             .push((MESSAGES_DB.into(), "HomeDomain", path, contents));
+    }
+
+    /// Back up changes that aren't in the database yet.
+    fn changes(&mut self, contents: Vec<u8>) {
+        let path = "Library/SMS/sms.db-wal".to_owned();
+        self.files.retain(|(id, ..)| id != MESSAGES_WAL);
+        self.files
+            .push((MESSAGES_WAL.into(), "HomeDomain", path, contents));
     }
 
     pub(crate) fn attachment(&mut self, path: &str, contents: &[u8]) {
@@ -157,10 +168,12 @@ impl Fake {
             )
             .unwrap();
         for (id, domain, path, contents) in &self.files {
+            let recorded = self.recorded.iter().find(|(of, _)| of == id);
+            let size = recorded.map_or(contents.len(), |(_, size)| *size);
             index
                 .execute(
                     "INSERT INTO Files VALUES (?1, ?2, ?3, 1, ?4)",
-                    params![id, domain, path, self.metadata(contents.len())],
+                    params![id, domain, path, self.metadata(size)],
                 )
                 .unwrap();
             let to = self.path(id);
@@ -232,9 +245,7 @@ fn takes_the_messages_out_and_cleans_up() {
         let (db, wal) = database(dir.path());
         let mut fake = Fake::new(dir.path().join("backup"), encrypted);
         fake.messages(db);
-        let path = "Library/SMS/sms.db-wal".to_owned();
-        fake.files
-            .push((MESSAGES_WAL.into(), "HomeDomain", path, wal));
+        fake.changes(wal);
         fake.write();
         let index = fs::read(fake.folder.join("Manifest.db")).unwrap();
 
@@ -456,4 +467,139 @@ fn a_file_must_be_as_long_as_the_index_says() {
         let err = read(100, wrong).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+}
+
+/// Open a backup, and return the number of messages or the error.
+fn count_messages(fake: &Fake, work: &Path) -> Result<i64, String> {
+    fake.write();
+    let mut last = (0, 0);
+    let contents = fake
+        .unlock()
+        .open(work, |done, total| {
+            assert!(done <= total, "{done} of {total}");
+            last = (done, total);
+        })
+        .map_err(|err| err.to_string());
+    let count = contents.map(|contents| {
+        assert_eq!(last.0, last.1);
+        Connection::open(contents.database())
+            .unwrap()
+            .query_row("SELECT count(*) FROM message", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+    count
+}
+
+#[test]
+fn a_whole_database_can_have_another_size_in_the_index() {
+    for encrypted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let (db, _) = database(dir.path());
+        let size = db.len();
+        let mut fake = Fake::new(dir.path().join("backup"), encrypted);
+        for recorded in [size + 144 * 4096, size - 4096, 0] {
+            fake.messages(db.clone());
+            fake.recorded = vec![(MESSAGES_DB, recorded)];
+            assert_eq!(count_messages(&fake, &work), Ok(1), "{recorded}");
+        }
+
+        let mut old_header = db.clone();
+        old_header[95] ^= 1;
+        let mut not_a_database = db.clone();
+        not_a_database[0] = 0;
+        for (what, wrong) in [
+            ("cut off", db[..size - 4096].to_vec()),
+            ("cut off in a page", db[..size - 1].to_vec()),
+            ("cut off in the header", db[..50].to_vec()),
+            ("too long", [&db[..], &[0; 4096]].concat()),
+            ("page count not current", old_header),
+            ("another kind of file", not_a_database),
+        ] {
+            let found = wrong.len();
+            fake.messages(wrong);
+            fake.recorded = vec![(MESSAGES_DB, size + 8192)];
+            let sizes = format!("{found} bytes, but the backup says {}", size + 8192);
+            let err = count_messages(&fake, &work).unwrap_err();
+            assert!(
+                err.contains(DB_NAME) && err.contains(&sizes),
+                "{what}: {err}"
+            );
+        }
+
+        // As long as its header says, but damaged further on.
+        let mut damaged = db.clone();
+        damaged[4096..].fill(0xff);
+        fake.messages(damaged);
+        let err = count_messages(&fake, &work).unwrap_err();
+        assert!(err.contains("could not copy"), "{err}");
+    }
+}
+
+#[test]
+fn recent_changes_are_never_lost_silently() {
+    for encrypted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let (db, wal) = database(dir.path());
+        let (db_size, wal_size) = (db.len(), wal.len());
+        let mut fake = Fake::new(dir.path().join("backup"), encrypted);
+        fake.messages(db);
+        fake.changes(wal);
+        assert_eq!(count_messages(&fake, &work), Ok(2));
+
+        for recorded in [wal_size - 1, wal_size + 1] {
+            fake.recorded = vec![(MESSAGES_WAL, recorded)];
+            let sizes = format!("{wal_size} bytes, but the backup says {recorded}");
+            let err = count_messages(&fake, &work).unwrap_err();
+            assert!(err.contains(WAL_NAME) && err.contains(&sizes), "{err}");
+        }
+        fake.recorded = vec![(MESSAGES_WAL, 0)];
+        let err = count_messages(&fake, &work).unwrap_err();
+        assert!(err.contains("says it is empty"), "{err}");
+        // The database is whole, but the changes may not belong to it.
+        fake.recorded = vec![(MESSAGES_DB, db_size + 4096)];
+        let err = count_messages(&fake, &work).unwrap_err();
+        assert!(err.contains("may not belong to it"), "{err}");
+
+        fake.changes(Vec::new());
+        assert_eq!(count_messages(&fake, &work), Ok(1));
+        fake.recorded.clear();
+        assert_eq!(count_messages(&fake, &work), Ok(1));
+        // Nothing to lose if an empty file isn't there at all.
+        fs::remove_file(fake.path(MESSAGES_WAL)).unwrap();
+        assert!(fake.unlock().open(&work, |_, _| {}).is_ok());
+    }
+}
+
+#[test]
+fn an_endless_file_cannot_fill_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let (db, wal) = database(dir.path());
+    let mut fake = Fake::new(dir.path().join("backup"), false);
+    fake.messages(db);
+    fake.changes(wal);
+    let index = fake.folder.join("Manifest.db");
+    for path in [fake.path(MESSAGES_DB), fake.path(MESSAGES_WAL), index] {
+        fake.write();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let err = fake.unlock().open(&work, |_, _| {}).err().unwrap();
+        assert!(err.to_string().contains("ordinary file"), "{err}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    // One that grows after we looked.
+    fake.write();
+    let contents = fake.unlock().open(&work, |_, _| {}).unwrap();
+    let entry = contents.backup.get_file(MESSAGES_DB).unwrap();
+    let to = dir.path().join("copy");
+    let file = create(&to).unwrap();
+    let stored = contents.stored_size(&entry).unwrap();
+    let copy = |stored| contents.copy(&entry, DB_NAME, stored, &file, &to, &mut |_| {});
+    assert_eq!(copy(stored).unwrap(), stored);
+    let err = copy(stored - 1).unwrap_err();
+    assert!(err.to_string().contains("grew"), "{err}");
 }
