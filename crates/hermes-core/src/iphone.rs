@@ -250,9 +250,7 @@ impl Unlocked {
         mut on_progress: impl FnMut(u64, u64),
     ) -> Result<Contents, BackupError> {
         let index = self.info.folder.join("Manifest.db");
-        let index_size = fs::metadata(&index)
-            .map_err(|err| BackupError::Io(index, err))?
-            .len();
+        let index_size = file_size(&index)?;
         let index = workspace.folder.join("Manifest.db");
         let wal_path = workspace.folder.join("chat.db-wal");
         let index_file = create(&index)?;
@@ -282,6 +280,7 @@ impl Unlocked {
         contents.copy(
             &self.index_entry(index_size)?,
             "its index",
+            index_size,
             &index_file,
             &index,
             &mut |_| {},
@@ -309,11 +308,12 @@ impl Unlocked {
             wal => wal,
         };
         // Not the sizes in the index: the database's can be wrong.
-        let total = contents.stored_size(&messages)?
-            + match &wal {
-                Some(wal) => contents.stored_size(wal)?,
-                None => 0,
-            };
+        let messages_stored = contents.stored_size(&messages)?;
+        let wal_stored = match &wal {
+            Some(wal) => contents.stored_size(wal)?,
+            None => 0,
+        };
+        let total = messages_stored + wal_stored;
         contents.require_space(total)?;
         let mut done = 0;
         let mut progress = |copied: u64| {
@@ -322,7 +322,7 @@ impl Unlocked {
         };
         let path = &contents.workspace.path;
         let to = &contents.workspace.file;
-        let size = contents.copy(&messages, DB_NAME, to, path, &mut progress)?;
+        let size = contents.copy(&messages, DB_NAME, messages_stored, to, path, &mut progress)?;
         if size != messages.metadata.size {
             let wrong = wrong_size(DB_NAME, size, messages.metadata.size);
             // They may be from different moments, and SQLite skips changes that
@@ -340,7 +340,14 @@ impl Unlocked {
         }
         match wal {
             Some(wal) => {
-                let size = contents.copy(&wal, WAL_NAME, &wal_file, &wal_path, &mut progress)?;
+                let size = contents.copy(
+                    &wal,
+                    WAL_NAME,
+                    wal_stored,
+                    &wal_file,
+                    &wal_path,
+                    &mut progress,
+                )?;
                 if size != wal.metadata.size {
                     let wrong = wrong_size(WAL_NAME, size, wal.metadata.size);
                     return Err(BackupError::Unreadable(wrong));
@@ -490,12 +497,7 @@ impl Contents {
 
     /// How much space a file takes in the backup, encrypted or not.
     fn stored_size(&self, entry: &BackupFileEntry) -> Result<u64, BackupError> {
-        let path = self.backup.backup_path.join(entry.source());
-        match fs::metadata(&path) {
-            Ok(found) => Ok(found.len()),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(BackupError::Denied),
-            Err(err) => Err(BackupError::Io(path, err)),
-        }
+        file_size(&self.backup.backup_path.join(entry.source()))
     }
 
     /// Check a file that the index says is empty.
@@ -528,10 +530,13 @@ impl Contents {
     }
 
     /// Returns the size, for the caller to check. Errors call the file `name`.
+    /// Stops after `stored` bytes, the space it takes in the backup, so that it
+    /// can't fill the disk if it grows.
     fn copy(
         &self,
         entry: &BackupFileEntry,
         name: &str,
+        stored: u64,
         mut to: &fs::File,
         to_path: &Path,
         on_progress: &mut impl FnMut(u64),
@@ -550,11 +555,29 @@ impl Contents {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(unreadable(err)),
             };
+            size += read as u64;
+            if size > stored {
+                return Err(BackupError::Unreadable(format!(
+                    "{name} grew while we were reading it"
+                )));
+            }
             to.write_all(&buffer[..read])
                 .map_err(|err| BackupError::Io(to_path.to_path_buf(), err))?;
-            size += read as u64;
             on_progress(read as u64);
         }
+    }
+}
+
+/// The size of an ordinary file. A link in a crafted backup could lead to a
+/// device that never ends.
+fn file_size(path: &Path) -> Result<u64, BackupError> {
+    match fs::metadata(path) {
+        Ok(found) if found.is_file() => Ok(found.len()),
+        Ok(_) => Err(BackupError::Unreadable(
+            "something in it isn't an ordinary file".into(),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(BackupError::Denied),
+        Err(err) => Err(BackupError::Io(path.to_path_buf(), err)),
     }
 }
 

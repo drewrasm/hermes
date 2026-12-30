@@ -572,3 +572,34 @@ fn recent_changes_are_never_lost_silently() {
         assert!(fake.unlock().open(&work, |_, _| {}).is_ok());
     }
 }
+
+#[test]
+fn an_endless_file_cannot_fill_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let (db, wal) = database(dir.path());
+    let mut fake = Fake::new(dir.path().join("backup"), false);
+    fake.messages(db);
+    fake.changes(wal);
+    let index = fake.folder.join("Manifest.db");
+    for path in [fake.path(MESSAGES_DB), fake.path(MESSAGES_WAL), index] {
+        fake.write();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let err = fake.unlock().open(&work, |_, _| {}).err().unwrap();
+        assert!(err.to_string().contains("ordinary file"), "{err}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    // One that grows after we looked.
+    fake.write();
+    let contents = fake.unlock().open(&work, |_, _| {}).unwrap();
+    let entry = contents.backup.get_file(MESSAGES_DB).unwrap();
+    let to = dir.path().join("copy");
+    let file = create(&to).unwrap();
+    let stored = contents.stored_size(&entry).unwrap();
+    let copy = |stored| contents.copy(&entry, DB_NAME, stored, &file, &to, &mut |_| {});
+    assert_eq!(copy(stored).unwrap(), stored);
+    let err = copy(stored - 1).unwrap_err();
+    assert!(err.to_string().contains("grew"), "{err}");
+}
