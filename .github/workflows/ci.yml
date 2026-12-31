@@ -41,7 +41,8 @@ jobs:
       - run: npm run build
         working-directory: app
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # Also writes the TypeScript types.
+      # The tests write them again. Without this, a removed type would stay.
+      - run: rm -r app/src/bindings
       - run: cargo test -p hermes-app
       - name: The TypeScript types match the Rust ones
         run: |

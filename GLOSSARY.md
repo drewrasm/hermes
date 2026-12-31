@@ -102,7 +102,8 @@ Newest first. Each one says what we chose, why, and what we rejected.
 - **The page's types are generated from the Rust ones** with `ts-rs`, behind core's `app` feature, and CI fails if they are out of date. **Rejected**: a second set of types in the app; `tauri-specta`, which has no stable release for Tauri 2.
 - **Attachments are shown through Tauri's asset protocol**, limited to the open archive's `blobs` folder. **Why**: it already handles seeking in video. **Rejected**: our own protocol by file id. **Limit**: Tauri can't take access back, so the attachments of an archive opened earlier stay readable until the app quits, and the page sees file paths.
 - **The page can't reach the network.** The content security policy blocks it, and the fonts are in the app.
-- **The app never changes what's saved.** **Limit**: SQLite may still make or tidy its helper files next to `hermes.db`, as with `hermes query`.
+- **The app never changes what's saved.** **Limit**: SQLite may still make or tidy its helper files next to `hermes.db`, and finish writing a save that was interrupted, as with `hermes query`.
+- **If the archive's drive is unplugged, the app notices before the next read** and says so. **Limit**: if it's unplugged during a read, the app can crash, because SQLite has a file mapped into memory. Nothing saved is lost.
 - **Made-up archives go through the real ingest**, from a made-up `chat.db`. **Why**: the app then sees what ingest really writes. **Rejected**: writing rows straight into a Hermes database.
 - **Screens show only what works.** Sidebar items appear with their screens. Light mode only for now.
 

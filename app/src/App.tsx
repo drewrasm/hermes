@@ -9,17 +9,18 @@ import { useRemembered } from "@/hooks/use-remembered";
 const WIDTHS = { "--sidebar-width": "220px", "--sidebar-width-icon": "68px" } as React.CSSProperties;
 
 export function App() {
-  const archive = useArchive();
+  const shown = useArchive();
   const [sidebarOpen, setSidebarOpen] = useRemembered("sidebar-open", true);
-  if (!archive) return null;
-  if (archive.type !== "open") return <NoArchive state={archive} />;
+  if (!shown) return null;
+  const { revision, state } = shown;
+  if (state.type !== "open") return <NoArchive state={state} revision={revision} />;
   return (
     <TooltipProvider>
       <SidebarProvider open={sidebarOpen} onOpenChange={setSidebarOpen} style={WIDTHS}>
         <AppSidebar />
         <SidebarInset>
-          {/* Another archive starts afresh. */}
-          <MessagesPage key={archive.folder} />
+          {/* Starts afresh each time an archive is opened, even the same one. */}
+          <MessagesPage key={revision} />
         </SidebarInset>
       </SidebarProvider>
     </TooltipProvider>

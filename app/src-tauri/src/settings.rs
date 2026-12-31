@@ -25,7 +25,10 @@ impl Settings {
 
     pub fn save(&self, folder: &Path) -> io::Result<()> {
         fs::create_dir_all(folder)?;
-        fs::write(folder.join(NAME), serde_json::to_vec_pretty(self)?)
+        // In one step, so a crash or a full disk can't leave half of it.
+        let new = folder.join("settings.json.new");
+        fs::write(&new, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(new, folder.join(NAME))
     }
 }
 

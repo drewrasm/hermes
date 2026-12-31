@@ -3,7 +3,10 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use hermes_core::{archive::ArchiveError, read::Reader, schema::SchemaError};
@@ -14,15 +17,26 @@ use ts_rs::TS;
 
 use crate::settings::Settings;
 
-/// Sent to the page with the new [`ArchiveState`].
+/// Sent to the page with the new [`Shown`].
 const CHANGED: &str = "archive-changed";
 
-/// What the page shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+/// What the page shows. A higher revision is newer, and each opening has its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+pub struct Shown {
+    revision: u32,
+    state: ArchiveState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ArchiveState {
     /// None was ever opened.
+    #[default]
     None,
+    /// A drive can take a while to wake up.
+    Opening {
+        folder: String,
+    },
     Open {
         folder: String,
     },
@@ -51,70 +65,128 @@ pub enum Problem {
 }
 
 #[derive(Default)]
-pub struct Current(Mutex<Inner>);
+pub struct Current {
+    inner: Mutex<Inner>,
+    choosing: AtomicBool,
+}
 
 #[derive(Default)]
 struct Inner {
-    /// `None` until the page first asks.
-    state: Option<ArchiveState>,
+    shown: Shown,
+    /// The archive we show, or tried to.
+    folder: Option<PathBuf>,
     reader: Option<Reader>,
 }
 
-/// What to show, after opening the remembered archive if we haven't yet.
-pub fn state(app: &AppHandle) -> ArchiveState {
-    let current = app.state::<Current>();
-    let mut inner = lock(&current);
-    if inner.state.is_none() {
-        inner.open(app, remembered(app));
-    }
-    inner.state.clone().unwrap_or(ArchiveState::None)
+pub fn shown(app: &AppHandle) -> Shown {
+    lock(&app.state::<Current>()).shown.clone()
 }
 
-/// Try the remembered archive again.
+/// Open the archive that was open last time.
+pub fn open_remembered(app: &AppHandle) {
+    if let Some(folder) = config(app).and_then(|config| Settings::load(&config).archive) {
+        let state = ArchiveState::Opening {
+            folder: display(app, &folder),
+        };
+        lock(&app.state::<Current>()).show(app, state);
+        open(app, folder);
+    }
+}
+
+/// Try the same archive again. The page keeps what it shows until this is done.
 pub fn open_again(app: &AppHandle) {
+    let folder = lock(&app.state::<Current>()).folder.clone();
+    if let Some(folder) = folder {
+        open(app, folder);
+    }
+}
+
+/// Doesn't hold the lock while it opens, so a slow drive doesn't stop them from
+/// choosing another archive. If they do, theirs wins.
+fn open(app: &AppHandle, folder: PathBuf) {
     let current = app.state::<Current>();
+    let mine = {
+        let mut inner = lock(&current);
+        inner.reader = None;
+        inner.folder = Some(folder.clone());
+        inner.shown.revision += 1;
+        inner.shown.revision
+    };
+    let opened = Reader::open(&folder);
     let mut inner = lock(&current);
-    inner.open(app, remembered(app));
-    inner.announce(app);
+    if inner.shown.revision != mine {
+        return;
+    }
+    match opened {
+        Ok(reader) => inner.set(app, reader),
+        Err(err) => {
+            let state = ArchiveState::Problem {
+                folder: display(app, &folder),
+                problem: Problem::from(&err),
+            };
+            inner.show(app, state);
+        }
+    }
 }
 
 /// Ask for a folder and open the archive in it. If that fails, say why and stay
 /// with the one we have.
 pub fn choose(app: &AppHandle) {
+    let current = app.state::<Current>();
+    // One dialog at a time.
+    if current.choosing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(folder) = ask(app) {
+        open_chosen(app, &folder);
+    }
+    current.choosing.store(false, Ordering::Release);
+}
+
+fn ask(app: &AppHandle) -> Option<PathBuf> {
     let mut dialog = app.dialog().file().set_title("Open Archive");
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }
-    if let Some(parent) = remembered(app).as_deref().and_then(Path::parent) {
+    let folder = lock(&app.state::<Current>()).folder.clone();
+    if let Some(parent) = folder.as_deref().and_then(Path::parent) {
         dialog = dialog.set_directory(parent);
     }
-    let Some(Ok(folder)) = dialog.blocking_pick_folder().map(|path| path.into_path()) else {
-        return;
-    };
-    match Reader::open(&folder) {
-        Ok(reader) => {
-            let settings = Settings {
-                archive: Some(reader.folder().to_path_buf()),
-            };
-            // If it can't be saved, they'll be asked again next time.
-            let saved = config(app).map(|config| settings.save(&config));
-            if let Some(Err(err)) = saved {
-                eprintln!("can't remember the archive: {err}");
-            }
-            let current = app.state::<Current>();
-            let mut inner = lock(&current);
-            inner.set(app, reader);
-            inner.announce(app);
-        }
+    dialog.blocking_pick_folder()?.into_path().ok()
+}
+
+fn open_chosen(app: &AppHandle, folder: &Path) {
+    // It may be the same archive, on a drive that was unplugged and is back.
+    if !connected(app) {
+        open_again(app);
+    }
+    let reader = match Reader::open(folder) {
+        Ok(reader) => reader,
         Err(err) => {
             let (title, text) = explain(&Problem::from(&err));
-            app.dialog()
-                .message(text)
-                .title(title)
-                .kind(MessageDialogKind::Warning)
-                .blocking_show();
+            return warn(app, title, text);
         }
+    };
+    let settings = Settings {
+        archive: Some(reader.folder().to_path_buf()),
+    };
+    lock(&app.state::<Current>()).set(app, reader);
+    let saved = config(app).map(|config| settings.save(&config));
+    if let Some(Err(err)) = saved {
+        warn(
+            app,
+            "Hermes can’t remember this archive",
+            format!("You’ll have to open it again next time. ({err})"),
+        );
     }
+}
+
+fn warn(app: &AppHandle, title: &str, text: String) {
+    app.dialog()
+        .message(text)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .blocking_show();
 }
 
 /// Read something from the open archive. If that fails because the archive is no
@@ -123,49 +195,48 @@ pub fn read<T>(
     app: &AppHandle,
     query: impl FnOnce(&Reader) -> Result<T, ArchiveError>,
 ) -> Result<T, String> {
-    let current = app.state::<Current>();
-    let mut inner = lock(&current);
-    let reader = inner.reader.as_ref().ok_or("no archive is open")?;
-    let err = match query(reader) {
-        Ok(found) => return Ok(found),
-        Err(err) => err,
+    let (err, folder) = {
+        let current = app.state::<Current>();
+        let inner = lock(&current);
+        let reader = inner.reader.as_ref().ok_or("no archive is open")?;
+        if reader.is_connected() {
+            match query(reader) {
+                Ok(found) => return Ok(found),
+                Err(err) => (err.to_string(), reader.folder().to_path_buf()),
+            }
+        } else {
+            let gone = "the archive’s drive was disconnected".into();
+            (gone, reader.folder().to_path_buf())
+        }
     };
-    let folder = reader.folder().to_path_buf();
-    if Reader::open(&folder).is_err() {
-        inner.open(app, Some(folder));
-        inner.announce(app);
+    if !connected(app) || Reader::open(&folder).is_err() {
+        open_again(app);
     }
-    Err(err.to_string())
+    Err(err)
+}
+
+/// Whether the archive that is open, if any, can still be used.
+fn connected(app: &AppHandle) -> bool {
+    let current = app.state::<Current>();
+    let inner = lock(&current);
+    inner.reader.as_ref().is_none_or(Reader::is_connected)
 }
 
 impl Inner {
-    fn open(&mut self, app: &AppHandle, folder: Option<PathBuf>) {
-        self.reader = None;
-        let Some(folder) = folder else {
-            self.state = Some(ArchiveState::None);
-            return;
-        };
-        match Reader::open(&folder) {
-            Ok(reader) => self.set(app, reader),
-            Err(err) => {
-                self.state = Some(ArchiveState::Problem {
-                    folder: display(app, &folder),
-                    problem: Problem::from(&err),
-                });
-            }
-        }
-    }
-
     fn set(&mut self, app: &AppHandle, reader: Reader) {
         show_files(app, reader.folder());
-        self.state = Some(ArchiveState::Open {
+        let state = ArchiveState::Open {
             folder: display(app, reader.folder()),
-        });
+        };
+        self.folder = Some(reader.folder().to_path_buf());
         self.reader = Some(reader);
+        self.show(app, state);
     }
 
-    fn announce(&self, app: &AppHandle) {
-        if let Err(err) = app.emit(CHANGED, &self.state) {
+    fn show(&mut self, app: &AppHandle, state: ArchiveState) {
+        self.shown.revision += 1;
+        self.shown.state = state;
+        if let Err(err) = app.emit(CHANGED, &self.shown) {
             eprintln!("can't tell the page: {err}");
         }
     }
@@ -185,15 +256,11 @@ fn show_files<R: Runtime>(app: &AppHandle<R>, archive: &Path) {
 }
 
 fn lock(current: &Current) -> MutexGuard<'_, Inner> {
-    current.0.lock().unwrap_or_else(PoisonError::into_inner)
+    current.inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn config(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok()
-}
-
-fn remembered(app: &AppHandle) -> Option<PathBuf> {
-    Settings::load(&config(app)?).archive
 }
 
 /// Like `~/Hermes Archive`.
@@ -260,7 +327,10 @@ fn explain(problem: &Problem) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests {
-    use hermes_core::demo::{Extra, create};
+    use hermes_core::{
+        demo::{Extra, create},
+        read::Section,
+    };
 
     use super::*;
 
@@ -321,5 +391,46 @@ mod tests {
         std::os::unix::fs::symlink(&other, linked.join("blobs")).unwrap();
         show_files(app, &linked);
         assert!(!scope.is_allowed(linked.join("blobs/secret.txt")));
+    }
+
+    /// Slow, and needs `hdiutil`, so it only runs when asked:
+    /// `cargo test -p hermes-app -- --ignored`
+    #[test]
+    #[ignore = "makes and removes a disk image"]
+    fn an_unplugged_drive_is_noticed() {
+        let hdiutil = |args: &[&str]| {
+            let done = std::process::Command::new("hdiutil").args(args).output();
+            assert!(done.unwrap().status.success(), "{args:?}");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (image, drive) = (
+            dir.path().join("drive.sparseimage"),
+            dir.path().join("drive"),
+        );
+        let (image, drive_name) = (image.to_str().unwrap(), drive.to_str().unwrap());
+        let plug_in = || hdiutil(&["attach", "-nobrowse", "-mountpoint", drive_name, image]);
+        let unplug = || hdiutil(&["detach", "-force", drive_name]);
+        // Only takes the space it uses. Ingest wants 1 GB free.
+        let kind = ["-type", "SPARSE", "-fs", "APFS", "-volname", "Hermes test"];
+        hdiutil(&[&["create", "-size", "3g"], &kind[..], &[image]].concat());
+        plug_in();
+        let folder = drive.join("archive");
+        create(&folder, Extra::default(), 1_800_000_000_000).unwrap();
+
+        let reader = Reader::open(&folder).unwrap();
+        assert!(reader.is_connected());
+        reader.conversations(Section::Main).unwrap();
+        unplug();
+        let unplugged = reader.is_connected();
+        let missing = problem(&folder);
+        plug_in();
+        let back = reader.is_connected();
+        drop(reader);
+        let count = Reader::open(&folder).and_then(|reader| reader.conversations(Section::Main));
+        unplug();
+        assert!(!unplugged);
+        assert_eq!(missing, Problem::Missing);
+        assert!(!back);
+        assert!(!count.unwrap().is_empty());
     }
 }

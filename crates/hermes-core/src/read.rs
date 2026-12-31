@@ -10,9 +10,12 @@ mod messages;
 mod runs;
 mod search;
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use imessage_database::rusqlite::{self, Connection, Transaction};
+use imessage_database::rusqlite::{self, Connection, Transaction, config::DbConfig};
 
 use crate::archive::{self, ArchiveError};
 
@@ -37,6 +40,9 @@ pub use search::{
 pub struct Reader {
     db: Connection,
     folder: PathBuf,
+    /// The folder, held open to notice when its drive goes away. Not `hermes.db`:
+    /// closing a second handle on that would drop SQLite's locks.
+    handle: fs::File,
 }
 
 /// Someone in a conversation. "Me" is not one of them.
@@ -107,11 +113,31 @@ impl Person {
     }
 }
 
+impl Drop for Reader {
+    /// Closing the last connection tidies the database, which would also use the
+    /// mapped file. If the drive is back, SQLite can't tell that it was away.
+    fn drop(&mut self) {
+        if !self.is_connected() {
+            let setting = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+            let _ = self.db.set_db_config(setting, true);
+        }
+    }
+}
+
 impl Reader {
     /// Open the archive in `folder`. Never creates or upgrades one.
     pub fn open(folder: &Path) -> Result<Self, ArchiveError> {
         let (db, folder) = archive::open_shared(folder)?;
-        Ok(Self { db, folder })
+        let handle =
+            fs::File::open(&folder).map_err(|err| ArchiveError::Io(folder.clone(), err))?;
+        Ok(Self { db, folder, handle })
+    }
+
+    /// Whether the drive the archive is on is still connected. Once it isn't,
+    /// drop this and open the archive again, even if the drive is back: SQLite has
+    /// a file mapped into memory, and using it would crash the process.
+    pub fn is_connected(&self) -> bool {
+        self.handle.metadata().is_ok()
     }
 
     /// Where the archive really is, with any links followed.

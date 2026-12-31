@@ -1,5 +1,5 @@
 import { FolderIcon, InfoIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { chooseArchive, openAgain } from "@/archive";
 import type { ArchiveState } from "@/bindings/ArchiveState";
 import type { Problem } from "@/bindings/Problem";
@@ -7,6 +7,7 @@ import { Logo } from "@/components/logo";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { cn } from "@/lib/utils";
 
 type Words = {
   label: string;
@@ -17,7 +18,18 @@ type Words = {
 };
 
 /** Shown when no archive is open: the first time, or when the last one can't be opened. */
-export function NoArchive({ state }: { state: Exclude<ArchiveState, { type: "open" }> }) {
+export function NoArchive({ state, revision }: { state: Exclude<ArchiveState, { type: "open" }>; revision: number }) {
+  if (state.type === "opening") {
+    return (
+      <Screen
+        // Most open at once, so don't flash this.
+        className="animate-in fade-in fill-mode-both delay-500"
+        words={{ label: "One moment", title: "Opening your archive…", text: "A drive that was asleep can take a little while." }}
+        note={<Folder folder={state.folder} />}
+        buttons={<BigButton variant="outline" onClick={chooseArchive}>Open another archive…</BigButton>}
+      />
+    );
+  }
   if (state.type === "none") {
     return (
       <Screen
@@ -41,32 +53,53 @@ export function NoArchive({ state }: { state: Exclude<ArchiveState, { type: "ope
   const words = explain(state.problem);
   return (
     <Screen
-      // Another problem is read out again.
-      key={state.problem.type}
       words={words}
-      note={
-        <>
-          <FolderIcon />
-          <AlertDescription className="min-w-0 break-words">
-            {state.problem.type === "missing" && "Last opened from "}
-            <Code>{state.folder}</Code>
-          </AlertDescription>
-        </>
-      }
+      alert={revision}
+      note={state.folder && <Folder folder={state.folder} before={state.problem.type === "missing" && "Last opened from "} />}
       buttons={
         words.chooseFirst ? (
           <>
-            <BigButton variant="outline" onClick={openAgain}>Try again</BigButton>
+            <TryAgain variant="outline" />
             <BigButton onClick={chooseArchive}>Open archive…</BigButton>
           </>
         ) : (
           <>
             <BigButton variant="outline" onClick={chooseArchive}>Open another archive…</BigButton>
-            <BigButton onClick={openAgain}>Try again</BigButton>
+            <TryAgain />
           </>
         )
       }
     />
+  );
+}
+
+function TryAgain({ variant }: { variant?: "outline" }) {
+  const [trying, setTrying] = useState(false);
+  return (
+    <BigButton
+      variant={variant}
+      // Not `disabled`, which would lose the keyboard focus.
+      aria-disabled={trying}
+      onClick={() => {
+        if (trying) return;
+        setTrying(true);
+        openAgain().finally(() => setTrying(false));
+      }}
+    >
+      {trying ? "Trying…" : "Try again"}
+    </BigButton>
+  );
+}
+
+function Folder({ folder, before }: { folder: string; before?: ReactNode }) {
+  return (
+    <>
+      <FolderIcon />
+      <AlertDescription className="min-w-0 break-words">
+        {before}
+        <Code>{folder}</Code>
+      </AlertDescription>
+    </>
   );
 }
 
@@ -119,25 +152,34 @@ function explain(problem: Problem): Words {
   }
 }
 
-function Screen({ words, note, buttons }: { words: Words; note: ReactNode; buttons: ReactNode }) {
+type ScreenProps = {
+  words: Words;
+  /** Read the words out, again each time this changes. */
+  alert?: number;
+  note: ReactNode;
+  buttons: ReactNode;
+  className?: string;
+};
+
+function Screen({ words, alert, note, buttons, className }: ScreenProps) {
   return (
-    <main className="flex min-h-svh flex-col bg-background px-16 pt-8 pb-10">
+    <main className={cn("flex min-h-svh flex-col bg-background px-16 pt-8 pb-10", className)}>
       <div className="flex items-center gap-2.5">
         <Logo />
         <span className="text-[17px] font-bold">Hermes</span>
       </div>
       <div className="m-auto flex w-full max-w-[760px] flex-col gap-9 py-12">
-        <div className="flex flex-col gap-4" role={words.label === "Welcome" ? undefined : "alert"}>
+        <div key={alert} className="flex flex-col gap-4" role={alert === undefined ? undefined : "alert"}>
           <p className="text-sm font-semibold tracking-[0.02em] text-primary uppercase">{words.label}</p>
           <h1 className="font-heading text-[44px] leading-[1.1] font-bold tracking-[-0.02em]">{words.title}</h1>
           <p className="text-lg leading-relaxed text-secondary-foreground">{words.text}</p>
         </div>
-        <Alert
+        {note && <Alert
           role="note"
           className="items-center rounded-[18px] border-none bg-muted px-4 py-3.5 text-secondary-foreground has-[>svg]:gap-x-3 *:[svg]:row-span-1 *:[svg]:size-5 *:[svg]:translate-y-0 *:data-[slot=alert-description]:text-secondary-foreground"
         >
           {note}
-        </Alert>
+        </Alert>}
       </div>
       <Separator />
       <div className="flex flex-wrap items-center justify-end gap-3 pt-6">{buttons}</div>

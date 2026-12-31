@@ -12,7 +12,7 @@ use tauri::{
     menu::{Menu, MenuItem, MenuItemKind},
 };
 
-use archive::{ArchiveState, Current};
+use archive::{Current, Shown};
 
 const OPEN: &str = "open-archive";
 
@@ -29,6 +29,11 @@ fn main() {
                 tauri::async_runtime::spawn_blocking(move || archive::choose(&app));
             }
         })
+        .setup(|app| {
+            let app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || archive::open_remembered(&app));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             archive_state,
             open_again,
@@ -42,8 +47,8 @@ fn main() {
 /// `(async)` runs a command off the main thread, so a slow drive doesn't freeze
 /// the window.
 #[tauri::command(async)]
-fn archive_state(app: AppHandle) -> ArchiveState {
-    archive::state(&app)
+fn archive_state(app: AppHandle) -> Shown {
+    archive::shown(&app)
 }
 
 #[tauri::command(async)]
@@ -100,7 +105,7 @@ mod tests {
         let config = Config::new()
             .with_large_int("number")
             .with_out_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/bindings"));
-        ArchiveState::export_all(&config).unwrap();
+        Shown::export_all(&config).unwrap();
         Section::export_all(&config).unwrap();
         Conversation::export_all(&config).unwrap();
         Place::export_all(&config).unwrap();
