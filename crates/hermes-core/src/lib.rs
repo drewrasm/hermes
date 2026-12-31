@@ -5,6 +5,8 @@
 
 pub mod archive;
 pub mod contacts;
+#[cfg(any(test, feature = "demo"))]
+pub mod demo;
 pub mod ingest;
 pub mod iphone;
 pub mod read;

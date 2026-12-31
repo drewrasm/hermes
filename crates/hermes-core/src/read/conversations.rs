@@ -21,6 +21,11 @@ const PREVIEW_LENGTH: usize = 200;
 
 /// One row of the conversation list.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Conversation {
     /// Ours. Stays the same from one run to the next.
     pub id: i64,
@@ -40,6 +45,11 @@ pub struct Conversation {
 
 /// Where Messages puts a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub enum Kind {
     Known,
     UnknownSender,
@@ -48,6 +58,11 @@ pub enum Kind {
 
 /// Which conversations to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Deserialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub enum Section {
     /// Everything but junk.
     Main,
@@ -55,12 +70,22 @@ pub enum Section {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Preview {
     pub sender: Sender,
     pub content: PreviewContent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum Sender {
     Me,
     Person(Person),
@@ -69,6 +94,11 @@ pub enum Sender {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum PreviewContent {
     /// The start of the text, on one line.
     Text(String),

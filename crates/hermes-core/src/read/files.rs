@@ -9,6 +9,11 @@ use crate::archive;
 /// One photo, video or other file. The same one from a Mac and an iPhone is one
 /// file here, though each device has its own row for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct File {
     /// Ours. Stays the same from one run to the next.
     pub id: i64,
@@ -25,6 +30,11 @@ pub struct File {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum StickerSource {
     Genmoji,
     Memoji,
@@ -35,6 +45,11 @@ pub enum StickerSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub enum FileKind {
     Photo,
     Video,
@@ -65,6 +80,11 @@ impl FileKind {
 
 /// Whether we have the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum FileState {
     Stored {
         path: PathBuf,

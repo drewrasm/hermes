@@ -41,6 +41,11 @@ pub struct Reader {
 
 /// Someone in a conversation. "Me" is not one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Person {
     /// Ours. Stays the same from one run to the next.
     pub id: i64,
@@ -51,6 +56,11 @@ pub struct Person {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Name {
     pub full: String,
     /// The first name, for where it's clear who is meant.
@@ -102,6 +112,11 @@ impl Reader {
     pub fn open(folder: &Path) -> Result<Self, ArchiveError> {
         let (db, folder) = archive::open_shared(folder)?;
         Ok(Self { db, folder })
+    }
+
+    /// Where the archive really is, with any links followed.
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// Run some queries that all see the same moment. Keep it short: until it

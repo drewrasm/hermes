@@ -16,6 +16,11 @@ use crate::archive::ArchiveError;
 
 /// Where to look for messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Deserialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum Place {
     Conversation(i64),
     /// Messages Apple has linked to no chat.
@@ -24,6 +29,11 @@ pub enum Place {
 
 /// Which messages to read. The numbers are [`Message::id`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Deserialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum Start {
     Latest,
     Before(i64),
@@ -36,6 +46,11 @@ pub enum Start {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Page {
     /// Oldest first.
     pub messages: Vec<Message>,
@@ -44,6 +59,11 @@ pub struct Page {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Message {
     /// Ours. Stays the same from one run to the next.
     pub id: i64,
@@ -80,6 +100,11 @@ pub struct Message {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub enum MessageKind {
     Message,
     /// Something that happened, such as someone leaving. See [`Message::event`].
@@ -90,6 +115,11 @@ pub enum MessageKind {
 
 /// What the sender of an event did.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum Event {
     Added(Sender),
     Removed(Sender),
@@ -111,6 +141,11 @@ pub enum Event {
 
 /// One bubble.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Part {
     pub index: i64,
     pub kind: PartKind,
@@ -132,6 +167,11 @@ pub struct Part {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub enum PartKind {
     Text,
     File,
@@ -145,12 +185,22 @@ pub enum PartKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Revision {
     pub at_ms: Option<i64>,
     pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Reaction {
     pub sender: Sender,
     pub kind: ReactionKind,
@@ -158,6 +208,11 @@ pub struct Reaction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct PlacedSticker {
     pub sender: Sender,
     pub file: Option<File>,
@@ -165,6 +220,11 @@ pub struct PlacedSticker {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum ReactionKind {
     Loved,
     Liked,
@@ -178,6 +238,11 @@ pub enum ReactionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Link {
     pub url: String,
     pub host: Option<String>,
@@ -185,6 +250,11 @@ pub struct Link {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct ReplyTo {
     /// Which bubble of the original, by [`Part::index`]. If it has no such
     /// bubble, the reply counts for its first one.
@@ -194,6 +264,11 @@ pub struct ReplyTo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Quote {
     pub message_id: i64,
     pub sender: Sender,

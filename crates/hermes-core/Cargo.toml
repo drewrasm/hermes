@@ -6,6 +6,16 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# What the app needs to pass the read API's types to its screens.
+app = ["dep:serde", "dep:ts-rs"]
+# Makes up an archive to develop the app with. See `src/demo.rs`.
+demo = ["dep:tempfile"]
+
+[[example]]
+name = "made-up-archive"
+required-features = ["demo"]
+
 [dependencies]
 crabapple.workspace = true
 imessage-database.workspace = true
@@ -13,10 +23,13 @@ imessage-database.workspace = true
 # Keep the version the same as imessage-database's.
 rusqlite = { version = "0.41", features = ["backup"] }
 rustix = { version = "1", features = ["fs"] }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
+ts-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 # To make encrypted backups for tests.
 aes-kw = "0.3"
-tempfile = "3"
+tempfile.workspace = true

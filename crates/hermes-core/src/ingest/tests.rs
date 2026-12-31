@@ -1,11 +1,11 @@
 //! Tests against databases shaped like Apple's, with made-up rows only.
 
-use std::io::Cursor;
-
-use imessage_database::plist::{Dictionary, Value};
-
 use super::*;
-use crate::contacts::tests::{FakeCard, write};
+pub(crate) use crate::demo::plist;
+use crate::demo::{
+    self, APPLE_TABLES,
+    contacts::{FakeCard, write},
+};
 
 // Message bodies in Apple's `typedstream` format, made with `NSArchiver` from
 // invented text.
@@ -75,33 +75,13 @@ pub(crate) fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// What Apple keeps about edits: `parts` bubbles, the texts one of them has had,
-/// and the bubbles that were unsent.
+/// [`demo::edit_summary`], with bodies in hex.
 pub(crate) fn edit_summary(parts: usize, edited: &[(i64, &str)], unsent: &[i64]) -> Vec<u8> {
-    let mut otr = Dictionary::new();
-    for part in 0..parts {
-        otr.insert(part.to_string(), Value::Dictionary(Dictionary::new()));
-    }
-    let mut root = Dictionary::new();
-    root.insert("otr".into(), Value::Dictionary(otr));
-    if !edited.is_empty() {
-        let events = edited.iter().map(|(date, body)| {
-            let mut event = Dictionary::new();
-            event.insert("d".into(), Value::Real(*date as f64));
-            event.insert("t".into(), Value::Data(bytes(body)));
-            Value::Dictionary(event)
-        });
-        let mut ec = Dictionary::new();
-        ec.insert("0".into(), Value::Array(events.collect()));
-        root.insert("ec".into(), Value::Dictionary(ec));
-    }
-    if !unsent.is_empty() {
-        let unsent = unsent.iter().map(|part| (*part).into()).collect();
-        root.insert("rp".into(), Value::Array(unsent));
-    }
-    let mut out = Cursor::new(Vec::new());
-    Value::Dictionary(root).to_writer_binary(&mut out).unwrap();
-    out.into_inner()
+    let edited: Vec<_> = edited
+        .iter()
+        .map(|(date, body)| (*date as f64, bytes(body)))
+        .collect();
+    demo::edit_summary(parts, &edited, unsent)
 }
 
 /// Nanoseconds since 2001, like Apple's dates. `n` is in seconds.
@@ -130,39 +110,10 @@ impl World {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let apple = Connection::open(dir.path().join("apple.db")).unwrap();
+        apple.execute_batch(APPLE_TABLES).unwrap();
         apple
             .execute_batch(
-                "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, country TEXT,
-                                      service TEXT, person_centric_id TEXT);
-                 CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, style INTEGER,
-                                    chat_identifier TEXT, service_name TEXT, display_name TEXT,
-                                    is_filtered INTEGER, properties BLOB);
-                 CREATE TABLE message (
-                     ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, text TEXT, attributedBody BLOB,
-                     message_summary_info BLOB, payload_data BLOB, service TEXT,
-                     handle_id INTEGER DEFAULT 0, other_handle INTEGER DEFAULT 0, subject TEXT,
-                     date INTEGER, date_read INTEGER DEFAULT 0, date_delivered INTEGER DEFAULT 0,
-                     date_edited INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0,
-                     is_read INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
-                     group_title TEXT, group_action_type INTEGER DEFAULT 0,
-                     associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
-                     associated_message_emoji TEXT, balloon_bundle_id TEXT,
-                     thread_originator_guid TEXT, thread_originator_part TEXT,
-                     expressive_send_style_id TEXT, error INTEGER DEFAULT 0,
-                     share_status INTEGER DEFAULT 0, from_the_future INTEGER);
-                 CREATE TABLE attachment (
-                     ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, uti TEXT, mime_type TEXT,
-                     transfer_name TEXT, total_bytes INTEGER DEFAULT 0,
-                     is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0,
-                     user_info BLOB, sticker_user_info BLOB, attribution_info BLOB,
-                     emoji_image_short_description TEXT);
-                 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
-                 CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
-                 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
-                 CREATE TABLE chat_recoverable_message_join (chat_id INTEGER, message_id INTEGER);
-                 CREATE TABLE chat_lookup (identifier TEXT, domain TEXT, chat INTEGER);
-
-                 INSERT INTO handle (ROWID, id, service) VALUES
+                "INSERT INTO handle (ROWID, id, service) VALUES
                      (1, '+15550100', 'iMessage'), (2, '+15550100', 'SMS'),
                      (3, 'sam@example.com', 'iMessage');
                  INSERT INTO chat (ROWID, guid, style, chat_identifier, service_name, display_name)
@@ -1691,18 +1642,6 @@ fn files_of_an_unencrypted_backup_are_checked() {
         "unreadable: not as long as the backup says"
     );
     assert!(world.blobs().is_empty());
-}
-
-/// A property list with one text value, in Apple's binary format.
-pub(crate) fn plist(pairs: &[(&str, &str)]) -> Vec<u8> {
-    let mut dictionary = Dictionary::new();
-    for (key, value) in pairs {
-        dictionary.insert((*key).into(), Value::String((*value).into()));
-    }
-    let mut out = Cursor::new(Vec::new());
-    let value = Value::Dictionary(dictionary);
-    value.to_writer_binary(&mut out).unwrap();
-    out.into_inner()
 }
 
 impl World {
