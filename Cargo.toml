@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/hermes-core", "crates/hermes-cli"]
+members = ["crates/hermes-core", "crates/hermes-cli", "app/src-tauri"]
+# The app only builds on a Mac, and needs its web part built first.
+default-members = ["crates/hermes-core", "crates/hermes-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,8 +17,11 @@ imessage-database = "=5.0.1"
 # Reads iPhone backups. By the author of imessage-database, and pinned like it.
 crabapple = "=0.4.8"
 clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tempfile = "3"
+ts-rs = "12"
 
 # Unlocking an iPhone backup takes millions of hashes, which is minutes without
 # optimization.

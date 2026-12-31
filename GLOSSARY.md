@@ -68,9 +68,10 @@ Agents: read this before working, and update it in the same PR when a term, beha
 
 ## How it works today
 
-- Cargo workspace with two crates:
+- Cargo workspace with three crates:
   - `crates/hermes-core`: all logic. Today it has `source`: it opens `chat.db` through `imessage-database` (`get_connection` + `Capabilities::determine`), returns the open connection or an `AccessError` (`Missing`, `Denied`, `Unusable`) translated from the library's errors, and counts what's inside with the library's `run_diagnostic` functions.
   - `crates/hermes-cli`: the `hermes` command, a thin wrapper over core. Today: `hermes snapshot` and `hermes doctor` (access check plus counts of messages, handles and attachments, including missing attachment files; errors go to stderr; `--attachment-root` for attachments that aren't in `~/Library/Messages`).
+  - `app/src-tauri`: the app's window, menu and commands, a thin wrapper over `hermes-core::read`. Its page is in `app/src`.
 - `hermes-core::schema`: the Hermes database DDL (`migrations/`) and a migration runner keyed on `PRAGMA user_version`. Tested against in-memory SQLite with fake rows.
 - `hermes-core::snapshot`: `create` copies `chat.db` with the backup API and returns a `Snapshot` (path, time, source path and size). `hermes snapshot` runs it (`--db`, `--out`).
 - `hermes-core::archive`: opens or creates an archive folder (`hermes.db`, readable only by the user) and locks it, so only one run writes at a time.
@@ -79,7 +80,9 @@ Agents: read this before working, and update it in the same PR when a term, beha
 - `hermes-core::contacts`: reads names, phone numbers and emails from the Mac's Contacts. Ingest saves the names it can match and joins people's handles with them.
 - `hermes-core::verify`: compares a snapshot with the archive, row by row, and returns a `Report` of counts. `hermes verify --archive <folder>` runs it and fails unless everything is there. It checks messages, chats, attachments and their files.
 - `hermes-core::read`: what the app shows. `Reader` opens an archive without locking it. Today it lists conversations, pages through their messages and searches them; `hermes query conversations`, `messages` and `search` print the results. `hermes query health` prints how the archive is doing. The rest is #2.
-- No sync or app yet. Those are #45 and the UI epic.
+- The app: opens an archive that `hermes ingest` made and remembers it for next time. If it can't be opened, the app says why. File > Open Archive… opens another. It only counts the conversations so far; the list is #63 and the messages are #64.
+- `hermes-core::demo` (feature `demo`): builds a made-up `chat.db` with contacts and attachments and saves it with the real ingest, for working on the app and testing it.
+- No sync yet (#45).
 
 Planned flow:
 
@@ -90,6 +93,19 @@ chat.db ──snapshot──▶ snapshot.db ──ingest (imessage-database)─�
 ## Decisions
 
 Newest first. Each one says what we chose, why, and what we rejected.
+
+### 2026-12-30: The app (#62)
+
+- **Tauri, React and shadcn, calling `hermes-core` directly.** **Why**: the logic is already in Rust, and the canvas maps onto shadcn. **Rejected**: SwiftUI, which would need a bridge to Rust.
+- **The first version only reads an archive.** Saving stays in the CLI. **Why**: the app doesn't need Full Disk Access. An archive from an older Hermes has to be updated with `hermes ingest` first.
+- **Suggested place for an archive: `~/Hermes Archive`.** **Why**: iCloud can sync Documents and Desktop, and Hermes is for freeing up iCloud.
+- **The page's types are generated from the Rust ones** with `ts-rs`, behind core's `app` feature, and CI fails if they are out of date. **Rejected**: a second set of types in the app; `tauri-specta`, which has no stable release for Tauri 2.
+- **Attachments are shown through Tauri's asset protocol**, limited to the open archive's `blobs` folder. **Why**: it already handles seeking in video. **Rejected**: our own protocol by file id. **Limit**: Tauri can't take access back, so the attachments of an archive opened earlier stay readable until the app quits, and the page sees file paths.
+- **The page can't reach the network.** The content security policy blocks it, and the fonts are in the app.
+- **The app never changes what's saved.** **Limit**: SQLite may still make or tidy its helper files next to `hermes.db`, and finish writing a save that was interrupted, as with `hermes query`.
+- **If the archive's drive is unplugged, the app notices before the next read** and says so. **Limit**: if it's unplugged during a read, the app can crash, because SQLite has a file mapped into memory. Nothing saved is lost.
+- **Made-up archives go through the real ingest**, from a made-up `chat.db`. **Why**: the app then sees what ingest really writes. **Rejected**: writing rows straight into a Hermes database.
+- **Screens show only what works.** Sidebar items appear with their screens. Light mode only for now.
 
 ### 2026-12-27: Archive health (#53)
 
@@ -275,5 +291,4 @@ Reviewed table by table. Full design in `docs/schema.md`; DDL in `crates/hermes-
 
 - **Schema facts to check on a real `chat.db`** (#8): listed at the end of `docs/schema.md`.
 - **How complete a Mac and an iPhone backup are** with Messages in iCloud on (#28, #38).
-- **App shell**: the earlier prototype used Tauri; not formally decided yet.
 - Display decisions: #12–#17.

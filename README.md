@@ -6,7 +6,7 @@ A private Mac app that keeps a local copy of your iMessages so you can free up i
 
 License: [GPL-3.0-or-later](LICENSE). Hermes builds on [`imessage-database`](https://github.com/ReagentX/imessage-exporter) (GPL-3.0).
 
-Status: early. The Rust backend is being built first; the app comes after.
+Status: early. Messages are saved with the `hermes` command. The app only reads them for now.
 
 - `GLOSSARY.md`: what everything means and why decisions were made
 - `AGENTS.md`: how to work in this repo

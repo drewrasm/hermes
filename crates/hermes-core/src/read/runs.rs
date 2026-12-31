@@ -8,6 +8,11 @@ use super::{File, Message, PartKind, Person, conversations::People, files};
 
 /// A piece of a bubble's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(tag = "type", content = "value", rename_all = "camelCase")
+)]
 pub enum Run {
     Text(Words),
     /// A Genmoji or other image that sits in the text like an emoji. `None` if we
@@ -17,6 +22,11 @@ pub enum Run {
 
 /// Text that looks the same from start to end.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Words {
     pub text: String,
     pub is_bold: bool,
@@ -33,6 +43,11 @@ pub struct Words {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "app",
+    derive(serde::Serialize, ts_rs::TS),
+    serde(rename_all = "camelCase")
+)]
 pub struct Mention {
     /// Their phone number or email.
     pub address: String,

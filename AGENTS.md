@@ -1,6 +1,6 @@
 # Agent guide
 
-Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust backend, UI later.
+Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust backend, and a Tauri app with a React page.
 
 ## Before you start
 
@@ -14,7 +14,7 @@ Hermes is a Mac app that keeps a private, local copy of a user's iMessages. Rust
 - **This repo is public.** Never commit secrets, personal details or real message data.
 - **Never commit real message data**: no `chat.db`, snapshots, archives, attachments, contact names or numbers, not even in tests or fixtures. Tests build their own synthetic databases.
 - Before writing code that reads, parses or checks Apple's data, look in `imessage-database` first (see `GLOSSARY.md` > Decisions). Don't reimplement what it already does.
-- Put logic in `hermes-core`. `hermes-cli` only parses arguments and prints.
+- Put logic in `hermes-core`. `hermes-cli` only parses arguments and prints, and `app` only shows what core returns.
 - Key stored data on Apple `guid`s, never on ROWIDs or `imessage-database`'s computed group IDs.
 - Keep `imessage-database` and `crabapple` pinned to exact versions. Upgrading is its own PR.
 - When you make or change a decision, or a term's meaning changes, update `GLOSSARY.md` in the same PR.
@@ -39,6 +39,25 @@ cargo run -p hermes-cli -- query health --archive <folder>   # last saves, space
 cargo run -p hermes-cli -- query search --archive <folder> <words>   # find messages and people (prints real messages)
 ```
 
+The app (Node 24 or newer; run these in `app/`):
+
+```sh
+npm ci
+npx tauri dev              # run it, reloading as you edit
+npx tauri build --debug    # build Hermes.app
+npm run build              # check the types and build the page
+cargo test -p hermes-app   # also writes src/bindings: commit what changes
+```
+
+Work on the app with a made-up archive, never a real one:
+
+```sh
+cargo run -p hermes-core --features demo --example made-up-archive -- <new folder>   # a few conversations with every kind of message
+cargo run --release -p hermes-core --features demo --example made-up-archive -- <new folder> 5000 100000   # a big one: 5,000 more conversations, 100,000 more messages in one
+```
+
+`cargo build` and `cargo test` leave the app out, so they work on Linux. Lint everything with `cargo clippy --workspace --all-targets --all-features -- -D warnings`, after `npm run build`.
+
 Reading `chat.db` or an iPhone backup needs Full Disk Access for whatever runs the command (terminal, IDE or agent app). `hermes doctor` says when it's missing.
 
 ## Layout
@@ -46,6 +65,8 @@ Reading `chat.db` or an iPhone backup needs Full Disk Access for whatever runs t
 ```
 crates/hermes-core/   all logic (source access, diagnostics, schema, contacts, snapshot, archive, ingest, iPhone backups, verify, read)
 crates/hermes-cli/    the `hermes` binary, a thin wrapper
+app/src/              the app's page (React, shadcn in components/ui, generated types in bindings/)
+app/src-tauri/        the app's window, menu and commands
 docs/schema.md        Hermes database design
 GLOSSARY.md           terms, current behavior, decisions
 ```

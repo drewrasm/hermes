@@ -10,7 +10,7 @@
 /archive/
 /snapshots/
 
-# Frontend / Tauri (for when the app lands)
+# Frontend / Tauri
 node_modules
 dist
 dist-ssr
@@ -39,3 +39,4 @@ yarn-error.log*
 *.ntvs*
 *.njsproj
 *.sln
+/app/src-tauri/gen/
